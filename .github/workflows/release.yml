@@ -37,7 +37,11 @@ jobs:
         run: Compress-Archive -Path target/${{ matrix.target }}/release/rcc-agent.exe,target/${{ matrix.target }}/release/rcc-cli.exe -DestinationPath rcc-${{ matrix.target }}.zip
       - name: package (linux)
         if: runner.os == 'Linux'
-        run: (cd target/${{ matrix.target }}/release && zip ../../rcc-${{ matrix.target }}.zip rcc-agent rcc-cli)
+        # -j junks the directory paths so the zip stores bare binary names.
+        # (The previous `cd target/.../release && zip ../../...` wrote the zip
+        # into target/ instead of the repo root, so upload-artifact found no
+        # files and the Linux leg failed — the v0.1.1 release failure.)
+        run: zip -j rcc-${{ matrix.target }}.zip target/${{ matrix.target }}/release/rcc-agent target/${{ matrix.target }}/release/rcc-cli
       - uses: actions/upload-artifact@v4
         with:
           name: rcc-${{ matrix.target }}
@@ -46,7 +50,13 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    # Only publish on a real tag push; a workflow_dispatch run is a build-only
+    # dry run (artifacts uploaded, nothing published).
+    if: startsWith(github.ref, 'refs/tags/')
     steps:
+      # The dist-mirror step below needs a git repo; download-artifact alone
+      # does not provide one.
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true

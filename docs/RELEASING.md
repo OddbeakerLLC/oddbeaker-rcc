@@ -1,0 +1,48 @@
+# Releasing RCC
+
+Two ways to produce release binaries. Both produce the same artifacts: one
+`rcc-<target>.zip` per target containing `rcc-agent` (+ `rcc-agent.exe` on
+Windows) and `rcc-cli`.
+
+## GitHub Actions (default distribution path)
+
+The `release` workflow (`.github/workflows/release.yml`) triggers on a `v*`
+tag push:
+
+1. Builds release binaries on `windows-latest` (`x86_64-pc-windows-msvc`) and
+   `ubuntu-latest` (`x86_64-unknown-linux-gnu`).
+2. Uploads each zip as a workflow artifact.
+3. On a tag (not on manual dispatch): attaches the zips to a GitHub Release
+   for the tag and force-mirrors the unzipped binaries to the artifacts-only
+   `dist` branch (layout `dist/<target>/rcc-agent[.exe]`), fetchable over
+   plain git.
+
+**Dry run without publishing:** run the workflow manually
+(`workflow_dispatch`) — it does steps 1–2 only. Use this to verify the build
+legs before cutting a tag.
+
+**Before tagging:** bump `version` in the root `Cargo.toml`
+(`[workspace.package]`) so the binaries self-identify (v0.1.1 was tagged
+without a bump and the agent console reported 0.1.0).
+
+History: v0.1.0 failed because `aws-lc-sys` (pulled in by rustls default
+features) needs NASM/CMake on Windows MSVC — removed, ring provider only.
+v0.1.1 still failed because the Linux packaging step wrote its zip into
+`target/` instead of the repo root, so `upload-artifact` found no files and
+the `release` job never ran (fixed 2026-12-30, along with a missing
+`actions/checkout` in the `release` job that would have broken the `dist`
+mirror).
+
+## Local build (no GitHub dependency)
+
+```sh
+scripts/build-release.sh            # host target
+scripts/build-release.sh x86_64-pc-windows-msvc   # on a Windows box
+```
+
+Run it on each OS you ship binaries for; cross-compiling the Windows MSVC
+target from Linux is not supported (ring's build script cannot
+cross-compile). The resulting `rcc-<target>.zip` files are identical in
+content to the CI artifacts — distribute them directly, or attach them to a
+GitHub Release via the web UI (Releases → Draft a new release → pick the
+tag → drop the zips) if public downloads are wanted without CI.
