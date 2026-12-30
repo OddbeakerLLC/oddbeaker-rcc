@@ -39,4 +39,4 @@ jobs:
       - name: build
         run: cargo build --workspace
       - name: test under Xvfb
-        run: xvfb-run -a cargo test --workspace
+        run: xvfb-run -a -s "-noreset" cargo test --workspace

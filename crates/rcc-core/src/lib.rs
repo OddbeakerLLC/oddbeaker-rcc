@@ -234,6 +234,132 @@ pub struct ScreenshotResult {
     pub data_base64: String,
 }
 
+/// Mouse button for `mouse_click` / `mouse_drag`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Scroll direction for `scroll`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Key-event direction for `key`; defaults to `tap` (press + release).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyDirection {
+    Press,
+    Release,
+    Tap,
+}
+
+/// Keyboard modifier accepted by `key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Super,
+}
+
+/// A point in absolute screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Params for `mouse_move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MouseMoveParams {
+    /// Display id; omitted = primary display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<u64>,
+    /// Absolute screen coordinates.
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Params for `mouse_click`. Position omitted = current cursor position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MouseClickParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    pub button: MouseButton,
+    /// Number of clicks (1 = single, 2 = double); defaults to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+}
+
+/// Params for `mouse_double_click`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MouseDoubleClickParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+}
+
+/// Params for `mouse_drag`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MouseDragParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<u64>,
+    pub from: Point,
+    pub to: Point,
+    /// Defaults to `left`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<MouseButton>,
+}
+
+/// Params for `scroll`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScrollParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    /// Number of scroll clicks; must be > 0.
+    pub delta: u32,
+    pub direction: ScrollDirection,
+}
+
+/// Params for `key`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyParams {
+    /// Key name (X keysym name such as `Return`, `F1`, `space`) or a single character.
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modifiers: Option<Vec<Modifier>>,
+    /// Defaults to `tap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<KeyDirection>,
+}
+
+/// Params for `type_text`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypeTextParams {
+    pub text: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -48,7 +48,7 @@ All coordinate-bearing methods use **absolute screen coordinates** scoped to a d
 | `key` | `{ key, modifiers? (subset of ctrl/alt/shift/super), direction? ("press"\|"release"\|"tap") }` | `{}` |
 | `type_text` | `{ text }` | `{}` |
 
-`display` omitted → primary display. Optional position omitted → current cursor position. `screenshot` defaults: `format` `jpeg`, `quality` 80, full display. `webp` is reserved (returns `UNSUPPORTED` until implemented). Input methods (`mouse_*`, `scroll`, `key`, `type_text`) are protocol v1 but return `UNSUPPORTED` until M2 lands injection.
+`display` omitted → primary display. Optional position omitted → current cursor position. `screenshot` defaults: `format` `jpeg`, `quality` 80, full display. `webp` is reserved (returns `UNSUPPORTED` until implemented). Input methods (`mouse_*`, `scroll`, `key`, `type_text`) are protocol v1: implemented on Linux/X11 (XTest) since M2; platforms without an input backend yet return `UNSUPPORTED`. Coordinates are absolute screen coordinates; with a `display` given the point must lie inside that display (`OUT_OF_BOUNDS` otherwise), without one inside the root screen. `key` accepts an X-style keysym name (`Return`, `F1`, `space`, …) or a single character; `type_text` types any string the server keymap can encode (ASCII always can; other characters use Unicode keysyms when bound).
 
 ## Errors
 

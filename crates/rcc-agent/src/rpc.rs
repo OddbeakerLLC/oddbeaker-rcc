@@ -1,6 +1,10 @@
 //! JSON-RPC dispatch: maps protocol methods onto the platform backend.
 
-use rcc_core::{codes, methods, PingResult, Request, Response, ScreenshotParams, PROTOCOL_VERSION};
+use rcc_core::{
+    codes, methods, KeyParams, MouseClickParams, MouseDoubleClickParams, MouseDragParams,
+    MouseMoveParams, PingResult, Request, Response, ScreenshotParams, ScrollParams, TypeTextParams,
+    PROTOCOL_VERSION,
+};
 
 use crate::backend;
 
@@ -33,18 +37,70 @@ pub async fn dispatch(req: Request) -> Response {
             })
             .await
         }
-        // Input methods are protocol v1 but land in M2.
-        methods::MOUSE_MOVE
-        | methods::MOUSE_CLICK
-        | methods::MOUSE_DOUBLE_CLICK
-        | methods::MOUSE_DRAG
-        | methods::SCROLL
-        | methods::KEY
-        | methods::TYPE_TEXT => Response::err(
-            req.id,
-            codes::UNSUPPORTED,
-            "input injection lands in M2; this agent build is observe-only",
-        ),
+        // Input methods (M2): mouse + keyboard injection via the platform backend.
+        methods::MOUSE_MOVE => {
+            let id = req.id;
+            run_blocking(id, move || {
+                let params: MouseMoveParams = req.params_as()?;
+                backend::backend().mouse_move(&params)?;
+                Ok(serde_json::json!({}))
+            })
+            .await
+        }
+        methods::MOUSE_CLICK => {
+            let id = req.id;
+            run_blocking(id, move || {
+                let params: MouseClickParams = req.params_as()?;
+                backend::backend().mouse_click(&params)?;
+                Ok(serde_json::json!({}))
+            })
+            .await
+        }
+        methods::MOUSE_DOUBLE_CLICK => {
+            let id = req.id;
+            run_blocking(id, move || {
+                let params: MouseDoubleClickParams = req.params_as()?;
+                backend::backend().mouse_double_click(&params)?;
+                Ok(serde_json::json!({}))
+            })
+            .await
+        }
+        methods::MOUSE_DRAG => {
+            let id = req.id;
+            run_blocking(id, move || {
+                let params: MouseDragParams = req.params_as()?;
+                backend::backend().mouse_drag(&params)?;
+                Ok(serde_json::json!({}))
+            })
+            .await
+        }
+        methods::SCROLL => {
+            let id = req.id;
+            run_blocking(id, move || {
+                let params: ScrollParams = req.params_as()?;
+                backend::backend().scroll(&params)?;
+                Ok(serde_json::json!({}))
+            })
+            .await
+        }
+        methods::KEY => {
+            let id = req.id;
+            run_blocking(id, move || {
+                let params: KeyParams = req.params_as()?;
+                backend::backend().key(&params)?;
+                Ok(serde_json::json!({}))
+            })
+            .await
+        }
+        methods::TYPE_TEXT => {
+            let id = req.id;
+            run_blocking(id, move || {
+                let params: TypeTextParams = req.params_as()?;
+                backend::backend().type_text(&params)?;
+                Ok(serde_json::json!({}))
+            })
+            .await
+        }
         other => Response::err(
             req.id,
             codes::METHOD_NOT_FOUND,
