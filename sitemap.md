@@ -43,6 +43,7 @@ README: scope, layout, transport, platform stance, MIT rationale. LICENSE: MIT (
 - **M1 (commit 9d431b9, pushed)** — transport + auth + Linux/X11 screenshot landed and smoke-tested end-to-end.
 - **M2 (commit 2afa767, pushed)** — mouse + keyboard injection via XTest landed on Linux/X11 (all seven input methods wired through RPC; 10 Xvfb-gated injection tests).
 - **M3 (Windows SendInput, commit b1f0666, pushed)** — Windows input backend landed (`backend/windows_backend.rs` + shared `backend/win_input.rs` helpers; `windows` crate 0.61, target-gated). Type-checked + clippy-clean against `x86_64-pc-windows-msvc` from the dev box; real injection still needs validation on Oddbeaker-03 (Windows 11). rcc-cli gained a generic `call` subcommand (commit 166f8e3, pushed) as the interim test client for input methods. Real-hardware validation procedure (step-by-step, for Tony) delivered to hub 2026-12-30. Remaining M2/M3 work: Windows screen capture (BitBlt/DXGI), dedicated input subcommands in rcc-cli (generic `call` covers testing meanwhile), real-hardware validation (Jobe XFCE device for X11; Oddbeaker-03 for SendInput), macOS CGEvent stays stubbed until Apple hardware exists.
+- **Release binaries (commit d5348fd, tag v0.1.0, pushed 2026-12-30)** — `.github/workflows/release.yml` builds release `rcc-agent`/`rcc-cli` for `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` on `v*` tags, attaches zips to a GitHub Release, and mirrors them to the artifacts-only `dist` branch. Operator download path for the Windows/Jobe end-to-end test.
 
 ## Known Issues
 
