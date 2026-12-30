@@ -5,9 +5,9 @@
 
 use base64::Engine;
 use rcc_core::{
-    codes, DisplayInfo, ImageFormat, KeyDirection, KeyParams, Modifier, MouseButton,
-    MouseClickParams, MouseDoubleClickParams, MouseDragParams, MouseMoveParams, Region, RpcError,
-    ScreenshotParams, ScreenshotResult, ScrollDirection, ScrollParams, TypeTextParams,
+    codes, DisplayInfo, KeyDirection, KeyParams, Modifier, MouseButton, MouseClickParams,
+    MouseDoubleClickParams, MouseDragParams, MouseMoveParams, RpcError, ScreenshotParams,
+    ScreenshotResult, ScrollDirection, ScrollParams, TypeTextParams,
 };
 use x11rb::connection::Connection as _;
 use x11rb::protocol::randr::ConnectionExt as RandRConnectionExt;
@@ -15,6 +15,8 @@ use x11rb::protocol::xproto::{ConnectionExt, ImageFormat as XImageFormat, Keycod
 use x11rb::protocol::xtest::ConnectionExt as XTestConnectionExt;
 use x11rb::rust_connection::RustConnection;
 
+use super::encode::{check_format, encode_jpeg};
+use super::win_input;
 use super::PlatformBackend;
 
 /// X protocol event types used with XTest fake input.
@@ -488,12 +490,7 @@ fn capture(
     root: x11rb::protocol::xproto::Window,
     params: &ScreenshotParams,
 ) -> Result<ScreenshotResult, RpcError> {
-    if params.format == Some(ImageFormat::Webp) {
-        return Err(RpcError::new(
-            codes::UNSUPPORTED,
-            "webp encoding is not implemented yet; use jpeg",
-        ));
-    }
+    check_format(params.format)?;
     let displays = displays(conn, screen, root)?;
 
     let display_id = params.display.unwrap_or(0);
@@ -507,31 +504,7 @@ fn capture(
             )
         })?;
 
-    let region = params.region.clone().unwrap_or(Region {
-        x: 0,
-        y: 0,
-        width: display.width,
-        height: display.height,
-    });
-    if region.width == 0 || region.height == 0 {
-        return Err(RpcError::new(
-            codes::INVALID_PARAMS,
-            "region width/height must be > 0",
-        ));
-    }
-    if region.x < 0
-        || region.y < 0
-        || region.x as u64 + region.width as u64 > display.width as u64
-        || region.y as u64 + region.height as u64 > display.height as u64
-    {
-        return Err(RpcError::new(
-            codes::OUT_OF_BOUNDS,
-            format!(
-                "region {}x{}+{}+{} exceeds display {}x{}",
-                region.width, region.height, region.x, region.y, display.width, display.height
-            ),
-        ));
-    }
+    let region = win_input::resolve_region(display, params.region.clone())?;
 
     let img = conn
         .get_image(
@@ -564,7 +537,7 @@ fn capture(
         region.width as usize,
         region.height as usize,
     )?;
-    let quality = params.quality.unwrap_or(80).clamp(1, 100);
+    let quality = params.quality.unwrap_or(80);
     let jpeg = encode_jpeg(&rgb, region.width, region.height, quality)?;
 
     Ok(ScreenshotResult {
@@ -641,17 +614,4 @@ fn channel(value: u32, (mask, bits): (u32, u32)) -> u8 {
         let v = v << (8 - bits);
         (v | (v >> bits)) as u8
     }
-}
-
-fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, RpcError> {
-    let mut out = Vec::new();
-    let enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    enc.encode(
-        rgb,
-        width as u16,
-        height as u16,
-        jpeg_encoder::ColorType::Rgb,
-    )
-    .map_err(|e| RpcError::new(codes::BACKEND_ERROR, format!("jpeg encode: {e}")))?;
-    Ok(out)
 }

@@ -1,10 +1,12 @@
-//! Windows input backend (SendInput).
+//! Windows backend: SendInput input + GDI screen capture.
 //!
 //! Mouse + keyboard injection via `SendInput`, mirroring the Linux/X11
 //! backend's behavior: absolute screen coordinates, bounds-checked against
 //! the target display (or the whole virtual desktop when no display is
 //! given), the same named-key surface, and the same error codes. Screen
-//! capture stays `UNSUPPORTED` until the Windows capture milestone.
+//! capture uses GDI (`BitBlt` into a compatible bitmap, `GetDIBits` into a
+//! top-down 32bpp buffer) — the simple, always-available v1 path; DXGI
+//! duplication is a future optimization.
 //!
 //! Coordinates are normalized over the **virtual desktop** (the bounding box
 //! of all monitors, `SM_*VIRTUALSCREEN`) using `MOUSEEVENTF_VIRTUALDESK`, so
@@ -13,6 +15,7 @@
 //! resolves single characters through `VkKeyScanW` so punctuation follows the
 //! active keyboard layout, like the X11 backend follows the server keymap.
 
+use base64::Engine;
 use rcc_core::{
     codes, DisplayInfo, KeyDirection, KeyParams, Modifier, MouseButton, MouseClickParams,
     MouseDoubleClickParams, MouseDragParams, MouseMoveParams, RpcError, ScreenshotParams,
@@ -21,7 +24,10 @@ use rcc_core::{
 use windows::core::BOOL;
 use windows::Win32::Foundation::{GetLastError, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, MONITORINFO,
+    SRCCOPY,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -35,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+use super::encode::{check_format, encode_jpeg};
 use super::win_input::{self, WHEEL_DELTA};
 use super::PlatformBackend;
 
@@ -45,11 +52,46 @@ impl PlatformBackend for WindowsBackend {
         monitors()
     }
 
-    fn screenshot(&self, _params: &ScreenshotParams) -> Result<ScreenshotResult, RpcError> {
-        Err(RpcError::new(
-            codes::UNSUPPORTED,
-            "screenshot is not implemented on Windows yet (capture lands with the Windows capture milestone)",
-        ))
+    fn screenshot(&self, params: &ScreenshotParams) -> Result<ScreenshotResult, RpcError> {
+        check_format(params.format)?;
+        let displays = monitors()?;
+
+        let display_id = params.display.unwrap_or(0);
+        let display = displays
+            .iter()
+            .find(|d| d.id == display_id)
+            .ok_or_else(|| {
+                RpcError::new(
+                    codes::UNKNOWN_DISPLAY,
+                    format!("no display with id {display_id}"),
+                )
+            })?;
+
+        let region = win_input::resolve_region(display, params.region.clone())?;
+
+        // Source rectangle in virtual-desktop coordinates (monitor origins can
+        // be negative on multi-monitor layouts).
+        let rgb = capture_region(
+            display.x + region.x,
+            display.y + region.y,
+            region.width,
+            region.height,
+        )?;
+        let jpeg = encode_jpeg(
+            &rgb,
+            region.width,
+            region.height,
+            params.quality.unwrap_or(80),
+        )?;
+
+        Ok(ScreenshotResult {
+            display: display.id,
+            format: "jpeg".to_string(),
+            width: region.width,
+            height: region.height,
+            scale_factor: display.scale_factor,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
+        })
     }
 
     fn mouse_move(&self, params: &MouseMoveParams) -> Result<(), RpcError> {
@@ -419,4 +461,124 @@ unsafe extern "system" fn enum_monitors(
         });
     }
     BOOL(1)
+}
+
+/// Capture a virtual-desktop rectangle with GDI and return RGB8 pixels.
+///
+/// `BitBlt` copies the screen area into a compatible bitmap (including
+/// layered windows via `CAPTUREBLT`), then `GetDIBits` reads it back as a
+/// top-down 32bpp BGRA buffer that is converted to RGB8 for the shared JPEG
+/// encoder. Every GDI object is released on all paths.
+fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>, RpcError> {
+    let err = |what: &str| -> RpcError {
+        let e = unsafe { GetLastError() };
+        RpcError::new(
+            codes::BACKEND_ERROR,
+            format!("{what} failed (win32 error {})", e.0),
+        )
+    };
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err(err("GetDC"));
+        }
+        let result = capture_with_screen_dc(screen, x, y, width, height, &err);
+        ReleaseDC(None, screen);
+        result
+    }
+}
+
+/// Capture body given a screen DC; owns the memory DC/bitmap lifetime.
+unsafe fn capture_with_screen_dc(
+    screen: HDC,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    err: &impl Fn(&str) -> RpcError,
+) -> Result<Vec<u8>, RpcError> {
+    unsafe {
+        let mem = CreateCompatibleDC(Some(screen));
+        if mem.is_invalid() {
+            return Err(err("CreateCompatibleDC"));
+        }
+        let bitmap = CreateCompatibleBitmap(screen, width as i32, height as i32);
+        if bitmap.is_invalid() {
+            let _ = DeleteDC(mem);
+            return Err(err("CreateCompatibleBitmap"));
+        }
+        let previous = SelectObject(mem, bitmap.into());
+        let blit = BitBlt(
+            mem,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            Some(screen),
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        );
+        let pixels = if blit.is_ok() {
+            read_bgra(mem, bitmap, width, height, err)
+        } else {
+            Err(err("BitBlt"))
+        };
+        SelectObject(mem, previous);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(mem);
+        pixels
+    }
+}
+
+/// Read a compatible bitmap back as a top-down 32bpp BGRA buffer (`GetDIBits`
+/// with a negative `biHeight`) and convert to RGB8.
+unsafe fn read_bgra(
+    mem: HDC,
+    bitmap: HBITMAP,
+    width: u32,
+    height: u32,
+    err: &impl Fn(&str) -> RpcError,
+) -> Result<Vec<u8>, RpcError> {
+    unsafe {
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                // Negative height = top-down rows (GDI defaults to bottom-up).
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; width as usize * height as usize * 4];
+        let copied = GetDIBits(
+            mem,
+            bitmap,
+            0,
+            height,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        if copied != height as i32 {
+            return Err(err("GetDIBits"));
+        }
+        Ok(bgra_to_rgb8(&bgra, width as usize * height as usize))
+    }
+}
+
+/// Drop the alpha channel of a 32bpp BGRA buffer (premultiplied alpha is
+/// irrelevant here — the alpha byte is discarded, RGB channels are kept).
+fn bgra_to_rgb8(bgra: &[u8], pixels: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels * 3);
+    for px in bgra.as_chunks::<4>().0.iter().take(pixels) {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+    }
+    out
 }

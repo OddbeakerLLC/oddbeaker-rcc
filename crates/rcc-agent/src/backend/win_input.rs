@@ -4,8 +4,44 @@
 //! normalization, key-name mapping) is unit-testable in CI on Linux; the
 //! Win32 calls themselves live in [`super::windows_backend`].
 
+use rcc_core::{codes, DisplayInfo, Region, RpcError};
+
 /// Wheel delta per scroll "click" (the Windows `WHEEL_DELTA` constant).
 pub const WHEEL_DELTA: i32 = 120;
+
+/// Resolve the effective capture region for a screenshot: `None` (or a
+/// region wider than the display) defaults to the full display, then the
+/// region is bounds-checked with the same semantics both backends use
+/// (`INVALID_PARAMS` for a zero-sized region, `OUT_OF_BOUNDS` when it does
+/// not fit inside the display).
+pub fn resolve_region(display: &DisplayInfo, region: Option<Region>) -> Result<Region, RpcError> {
+    let region = region.unwrap_or(Region {
+        x: 0,
+        y: 0,
+        width: display.width,
+        height: display.height,
+    });
+    if region.width == 0 || region.height == 0 {
+        return Err(RpcError::new(
+            codes::INVALID_PARAMS,
+            "region width/height must be > 0",
+        ));
+    }
+    if region.x < 0
+        || region.y < 0
+        || i64::from(region.x) + i64::from(region.width) > i64::from(display.width)
+        || i64::from(region.y) + i64::from(region.height) > i64::from(display.height)
+    {
+        return Err(RpcError::new(
+            codes::OUT_OF_BOUNDS,
+            format!(
+                "region {}x{}+{}+{} exceeds display {}x{}",
+                region.width, region.height, region.x, region.y, display.width, display.height
+            ),
+        ));
+    }
+    Ok(region)
+}
 
 /// Normalize an absolute screen point into SendInput's 0..=65535 absolute
 /// space over a rectangle with top-left `(vx, vy)` and size `(vw, vh)`.
@@ -118,5 +154,86 @@ mod tests {
         assert_eq!(vk_for_char('7'), Some(0x37));
         assert_eq!(vk_for_char('!'), None); // layout-dependent, runtime-resolved
         assert_eq!(vk_for_char('é'), None);
+    }
+
+    fn display(width: u32, height: u32) -> DisplayInfo {
+        DisplayInfo {
+            id: 0,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale_factor: 1.0,
+        }
+    }
+
+    #[test]
+    fn region_defaults_to_the_full_display() {
+        let d = display(1920, 1080);
+        assert_eq!(
+            resolve_region(&d, None).unwrap(),
+            Region {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            }
+        );
+    }
+
+    #[test]
+    fn region_inside_the_display_is_kept() {
+        let d = display(1920, 1080);
+        let r = Region {
+            x: 100,
+            y: 50,
+            width: 640,
+            height: 480,
+        };
+        assert_eq!(resolve_region(&d, Some(r.clone())).unwrap(), r);
+    }
+
+    #[test]
+    fn zero_sized_region_is_invalid_params() {
+        let d = display(1920, 1080);
+        let err = resolve_region(
+            &d,
+            Some(Region {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 10,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn region_outside_the_display_is_out_of_bounds() {
+        let d = display(1920, 1080);
+        for region in [
+            Region {
+                x: -1,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            Region {
+                x: 0,
+                y: 0,
+                width: 1921,
+                height: 10,
+            },
+            Region {
+                x: 0,
+                y: 1000,
+                width: 10,
+                height: 81,
+            },
+        ] {
+            let err = resolve_region(&d, Some(region)).unwrap_err();
+            assert_eq!(err.code, codes::OUT_OF_BOUNDS);
+        }
     }
 }

@@ -78,6 +78,7 @@ mod stub {
 
 // The Windows backend is the only consumer, but the module stays compiled on
 // every platform so its pure logic is unit-tested in CI on Linux.
+mod encode;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod win_input;
 #[cfg(target_os = "windows")]
