@@ -52,6 +52,15 @@ enum Command {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// Generic JSON-RPC call — interim test client for the input methods
+    /// (mouse_move, mouse_click, mouse_double_click, mouse_drag, scroll,
+    /// key, type_text) until they get dedicated subcommands.
+    Call {
+        /// Method name, e.g. mouse_move.
+        method: String,
+        /// Params as a JSON object literal, e.g. '{"x":100,"y":200}'.
+        params: Option<String>,
+    },
 }
 
 fn parse_region(s: &str) -> Result<rcc_core::Region, String> {
@@ -133,6 +142,15 @@ async fn run() -> Result<(), String> {
             };
             let params = serde_json::to_value(&params).map_err(|e| e.to_string())?;
             conn.call(methods::SCREENSHOT, Some(params)).await
+        }
+        Command::Call { method, params } => {
+            let params = match params {
+                Some(raw) => {
+                    Some(serde_json::from_str(raw).map_err(|e| format!("bad params JSON: {e}"))?)
+                }
+                None => None,
+            };
+            conn.call(method, params).await
         }
     }
     .map_err(|e| e.to_string())?;
