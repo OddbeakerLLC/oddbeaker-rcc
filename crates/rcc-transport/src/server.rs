@@ -109,7 +109,7 @@ where
     let acceptor = TlsAcceptor::from(Arc::new(identity.server_config()?));
     let token = token.to_string();
     loop {
-        let (stream, _peer) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(x) => x,
             Err(_) => continue,
         };
@@ -119,9 +119,35 @@ where
         let hooks = hooks.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_connection(acceptor, token, handler, hooks, stream).await {
-                eprintln!("rcc-agent: connection ended: {e}");
+                if is_plaintext_probe(&e) {
+                    // Plaintext client (http:// probe, port scanner) on the
+                    // TLS port: dies inside the TLS accept before any auth or
+                    // RPC, so it is harmless — debug-level noise only.
+                    if cfg!(debug_assertions) {
+                        eprintln!("rcc-agent: non-TLS client on TLS port from {peer}");
+                    }
+                } else {
+                    eprintln!("rcc-agent: connection ended ({peer}): {e}");
+                }
             }
         });
+    }
+}
+
+/// True when a connection error is the signature of a plaintext client
+/// (http:// probe, `ws://` client, port/health scanner) hitting the TLS port:
+/// rustls rejects the first received bytes as an invalid TLS record. Such a
+/// connection dies inside the TLS accept — before token auth or any RPC — so
+/// it is harmless and only worth debug-level logging.
+pub fn is_plaintext_probe(err: &TransportError) -> bool {
+    match err {
+        TransportError::Io(e) => {
+            let msg = e.to_string();
+            msg.contains("corrupt message")
+                || msg.contains("InvalidContentType")
+                || msg.contains("not a valid TLS record")
+        }
+        _ => false,
     }
 }
 

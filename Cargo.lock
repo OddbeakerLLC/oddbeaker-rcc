@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "rcc-agent"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64",
  "clap",
@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "rcc-cli"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "clap",
  "rcc-core",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "rcc-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "rcc-transport"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "dirs",
  "futures-util",

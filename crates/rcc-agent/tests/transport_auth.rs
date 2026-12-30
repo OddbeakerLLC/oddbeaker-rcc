@@ -177,6 +177,41 @@ async fn pin_mismatch_is_refused_on_second_connect() {
     );
 }
 
+/// A plaintext client (http:// probe, port scanner) hitting the TLS port must
+/// be classified as a harmless probe (debug-level log, peer addr captured) and
+/// must not disturb the accept loop: a real client connects right after.
+#[tokio::test]
+async fn plaintext_probe_is_classified_and_server_survives() {
+    use rcc_transport::server::is_plaintext_probe;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Classifier: the rustls deframer signature for non-TLS first bytes.
+    let probe = rcc_transport::TransportError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "received corrupt message of type InvalidContentType",
+    ));
+    assert!(is_plaintext_probe(&probe));
+    assert!(!is_plaintext_probe(&rcc_transport::TransportError::Auth(
+        "bad token".into()
+    )));
+
+    let (port, token, _dir) = spawn_agent().await;
+    // Fire a plaintext HTTP probe at the TLS port and drain until EOF (the
+    // server drops the connection inside the failed TLS accept).
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: probe\r\n\r\n")
+        .await
+        .unwrap();
+    s.flush().await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
+    drop(s);
+    // The accept loop survived the probe: a real TLS client still connects.
+    connect_with_token(port, &token).await.unwrap();
+}
+
 /// Session hooks (M3 consent tracking): on_connect fires after auth passes,
 /// on_disconnect when the connection ends; auth failures fire neither.
 #[tokio::test]
