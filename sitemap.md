@@ -7,25 +7,28 @@ Remote Computer Control (RCC): gives an AI agent the ability to control a comput
 ## Structure
 
 ### Cargo.toml
-Workspace root: members `crates/rcc-core`, `crates/rcc-agent`, `crates/rcc-cli`; shared workspace package metadata (version/edition/license).
+Workspace root: members `crates/rcc-core`, `crates/rcc-transport`, `crates/rcc-agent`, `crates/rcc-cli`; shared workspace package metadata (version/edition/license).
 
 ### crates/rcc-core/src/lib.rs
-Transport-agnostic protocol types: v1 method-name constants (`ping`, `list_displays`, `screenshot`, `mouse_move`, `mouse_click`, `mouse_double_click`, `mouse_drag`, `scroll`, `key`, `type_text`) and JSON-RPC 2.0 envelope structs (`Request`/`Response`/`RpcError`) with unit tests. No platform code, no external deps yet (serialization lands with the M1 transport).
+Transport-agnostic protocol types: `PROTOCOL_VERSION` ("1.0"), v1 method-name constants, JSON-RPC 2.0 envelope structs (`Request`/`Response`/`RpcError`, serde), typed params/results (`DisplayInfo`, `ScreenshotParams`/`Result`, `Region`, `ImageFormat`), and the final v1 error codes (`codes` module: standard JSON-RPC + -32000..-32005). Unit tests.
 
-### crates/rcc-agent/src/main.rs
-M0 stub binary (prints version). Will own screen capture + input injection behind one platform-backend trait.
+### crates/rcc-transport/src/ (lib, server, client)
+Shared TLS WebSocket transport. `server.rs`: TLS listener (self-signed identity generated on first run, stored 0600), token check (constant-time) inside the WS upgrade callback (401 pre-RPC), frame loop (one JSON-RPC message per text frame). `client.rs`: connect with TOFU cert pinning (custom rustls verifier; SHA-256 fingerprint; pin mismatch refused), `Connection::call` request/response, graceful `close()`. `lib.rs`: token generation (32 bytes base64url), 0600 file helpers, `PinStore` (known_hosts.json), default paths. Unit tests.
+
+### crates/rcc-agent/src/ (main, lib, rpc, backend, backend/x11)
+Agent daemon. `main.rs`: CLI args (`--listen` default 127.0.0.1:9381, `--data-dir`, `--print-token`), token/cert bootstrap, serve loop. `rpc.rs`: JSON-RPC dispatch — `ping`, `list_displays`, `screenshot` live; input methods return UNSUPPORTED until M2; blocking backend calls run via spawn_blocking. `backend.rs`: `PlatformBackend` trait + per-platform selection (non-Linux stubs return UNSUPPORTED). `backend/x11.rs`: Linux/X11 capture via pure-Rust x11rb — randr monitors (root-window fallback), `get_image` ZPixmap→RGB8 honoring server byte order + root visual masks, JPEG encode (quality 1..=100, default 80). Integration tests: `tests/transport_auth.rs` (no X needed) and `tests/x11_capture.rs` (Xvfb-gated, runs in CI under xvfb-run).
 
 ### crates/rcc-cli/src/main.rs
-M0 stub binary (prints version). Thin agent-agnostic JSON-RPC client.
+Reference non-MCP client: `ping`, `list-displays`, `screenshot` (`--display`, `--region x,y,w,h`, `--quality`, `-o out.jpg`); `--url` (default wss://127.0.0.1:9381), `--token-file`/`RCC_TOKEN_FILE`, `--pin-store` (default ~/.config/rcc/known_hosts.json); TOFU-pins the agent cert on first connect. Unit tests.
 
 ### protocol/PROTOCOL.md
-Canonical wire protocol doc: transports (wss/TLS primary, UDS/stdio convenience), token auth handshake, v1 method table (absolute coordinates per display), error classes, versioning.
+Canonical wire protocol doc, **v1.0**: transports, final wire framing (one JSON-RPC message per WS text frame, integer ids, no batches), Bearer-token auth in the upgrade handshake, v1 method table, final error-code table, versioning.
 
 ### docs/SECURITY.md
-Security model: threat model, pairing token (0600, never in repo), TLS-only network transport, consent indicator, local audit log, platform permission notes (macOS Screen Recording/Accessibility).
+Security model: threat model, pairing token (0600, never in repo), TLS cert strategy (pinned self-signed TOFU = v1 default; operator-supplied certs = future option), loopback-default bind, consent indicator, local audit log, platform permission notes.
 
 ### .github/workflows/ci.yml
-CI matrix: fmt/clippy/build/test on ubuntu/windows/macos, plus a Linux Xvfb job (xvfb + libx11/libxtst) wired for real injection tests from M1/M2.
+CI matrix: fmt/clippy/build/test on ubuntu/windows/macos, plus a Linux Xvfb job (xvfb + libx11/libxtst) that runs the real capture tests under `xvfb-run`.
 
 ### README.md / LICENSE
 README: scope, layout, transport, platform stance, MIT rationale. LICENSE: MIT (replaced the GPL-3 initial-commit license per operator decision).
@@ -37,9 +40,9 @@ README: scope, layout, transport, platform stance, MIT rationale. LICENSE: MIT (
 
 ## Active Work
 
-- **M0 (this commit)** — skeleton in place: workspace + stub crates, PROTOCOL.md, SECURITY.md, CI matrix, MIT license. Next: M1 (transport + auth + Linux/X11 screenshot, Xvfb-testable).
+- **M1 (commit 9d431b9, pushed)** — transport + auth + Linux/X11 screenshot landed and smoke-tested end-to-end. Next: M2 (mouse + keyboard injection via XTest first, SendInput/CGEvent in parallel).
 
 ## Known Issues
 
-- No Rust toolchain on the dev machine yet — M0 files are written but `cargo check`/`cargo test` have not run locally; CI is the first real compile. Install request filed with hub.
-- GitHub initial commit was GPL-3; replaced with MIT in M0 (operator decision). If the repo was ever cloned/forked under GPL before this commit, that snapshot remains GPL.
+- No Xvfb/X11 on the dev box — the Xvfb-gated X11 capture tests only execute in CI locally-skipped; an install approval for `xvfb` would enable local end-to-end capture testing.
+- GitHub initial commit was GPL-3; replaced with MIT in M0 (operator decision). If the repo was ever cloned/forked under GPL before that commit, that snapshot remains GPL.
