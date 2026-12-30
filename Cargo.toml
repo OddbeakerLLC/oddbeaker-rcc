@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rcc-core",
+    "crates/rcc-transport",
     "crates/rcc-agent",
     "crates/rcc-cli",
 ]
@@ -15,6 +16,7 @@ authors = ["Oddbeaker LLC"]
 
 [workspace.dependencies]
 rcc-core = { path = "crates/rcc-core" }
+rcc-transport = { path = "crates/rcc-transport" }
 
 [profile.release]
 lto = "thin"

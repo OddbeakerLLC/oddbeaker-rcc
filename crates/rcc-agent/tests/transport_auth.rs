@@ -1,0 +1,178 @@
+//! Transport + auth integration test (no X server needed): correct token is
+//! accepted, wrong token is rejected at the WebSocket upgrade, unknown methods
+//! get METHOD_NOT_FOUND.
+
+use std::time::Duration;
+
+use rcc_core::{codes, methods, Response};
+use rcc_transport::client;
+use rcc_transport::server::{serve, TlsIdentity};
+use rcc_transport::PinStore;
+
+async fn spawn_agent() -> (u16, String, tempdir::TempDir) {
+    let dir = tempdir::TempDir::new();
+    let identity = TlsIdentity::load_or_generate(&dir.path).unwrap();
+    let token = rcc_transport::load_or_generate_token(&dir.path.join("token")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token_for_serve = token.clone();
+    tokio::spawn(async move {
+        let _ = serve(listener, &identity, &token_for_serve, |req| async move {
+            match req.method.as_str() {
+                methods::PING => Response::ok(
+                    req.id,
+                    serde_json::json!({ "version": rcc_core::PROTOCOL_VERSION, "agent": "test" }),
+                ),
+                _ => Response::err(req.id, codes::METHOD_NOT_FOUND, "nope"),
+            }
+        })
+        .await;
+    });
+    // Give the accept loop a moment.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    (port, token, dir)
+}
+
+pub mod tempdir {
+    use std::path::PathBuf;
+    use std::process;
+
+    pub struct TempDir {
+        pub path: PathBuf,
+    }
+
+    impl TempDir {
+        pub fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("rcc-test-{}-{}", process::id(), fastrand_id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Default for TempDir {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn fastrand_id() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+}
+
+async fn connect_with_token(port: u16, token: &str) -> Result<(), String> {
+    let dir = tempdir::TempDir::new();
+    let store = PinStore::default();
+    let url = format!("wss://127.0.0.1:{port}");
+    let outcome = client::connect(
+        &url,
+        token,
+        "test-host",
+        &store,
+        &dir.path.join("pins.json"),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut conn = outcome.connection;
+    let resp = conn
+        .call(methods::PING, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(resp.error.is_none());
+    assert_eq!(resp.result.unwrap()["agent"], "test");
+    Ok(())
+}
+
+#[tokio::test]
+async fn correct_token_is_accepted() {
+    let (port, token, dir) = spawn_agent().await;
+    connect_with_token(port, &token).await.unwrap();
+    drop(dir);
+}
+
+#[tokio::test]
+async fn wrong_token_is_rejected_before_any_rpc() {
+    let (port, _token, _dir) = spawn_agent().await;
+    let err = connect_with_token(port, "wrong-token").await.unwrap_err();
+    assert!(err.contains("token"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn unknown_method_gets_method_not_found() {
+    let (port, token, _dir) = spawn_agent().await;
+    let dir = tempdir::TempDir::new();
+    let outcome = client::connect(
+        &format!("wss://127.0.0.1:{port}"),
+        &token,
+        "test-host",
+        &PinStore::default(),
+        &dir.path.join("pins.json"),
+    )
+    .await
+    .unwrap();
+    let mut conn = outcome.connection;
+    let resp = conn.call("bogus_method", None).await.unwrap();
+    assert_eq!(resp.error.unwrap().code, codes::METHOD_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pin_mismatch_is_refused_on_second_connect() {
+    let (port, token, _dir) = spawn_agent().await;
+    let dir = tempdir::TempDir::new();
+    let pins = dir.path.join("pins.json");
+    // First connect learns the pin.
+    let outcome = client::connect(
+        &format!("wss://127.0.0.1:{port}"),
+        &token,
+        "test-host",
+        &PinStore::default(),
+        &pins,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.newly_pinned.is_some());
+    // Second connect succeeds against the same cert.
+    let store = PinStore::load(&pins);
+    let outcome2 = client::connect(
+        &format!("wss://127.0.0.1:{port}"),
+        &token,
+        "test-host",
+        &store,
+        &pins,
+    )
+    .await
+    .unwrap();
+    assert!(outcome2.newly_pinned.is_none());
+    // A pin store with a wrong fingerprint must be refused.
+    let mut bad = PinStore::load(&pins);
+    bad.set(
+        "test-host",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    let outcome = client::connect(
+        &format!("wss://127.0.0.1:{port}"),
+        &token,
+        "test-host",
+        &bad,
+        &pins,
+    )
+    .await;
+    let err = match outcome {
+        Ok(_) => panic!("connect with wrong pin should fail"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("fingerprint mismatch"),
+        "unexpected: {err}"
+    );
+}
