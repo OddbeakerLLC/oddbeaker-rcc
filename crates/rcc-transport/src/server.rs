@@ -16,6 +16,15 @@ use rcc_core::{Request, Response};
 
 use crate::{cert_fingerprint, ct_eq, write_private, TransportError};
 
+/// Session lifecycle hooks fired by the server: `on_connect` after a
+/// connection passes token auth (before any RPC), `on_disconnect` when that
+/// connection ends (clean close, error, or drop). Auth failures fire neither.
+#[derive(Clone)]
+pub struct SessionHooks {
+    pub on_connect: std::sync::Arc<dyn Fn() + Send + Sync>,
+    pub on_disconnect: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
 /// A self-signed TLS identity: DER cert + PKCS#8 DER key.
 pub struct TlsIdentity {
     pub cert_der: Vec<u8>,
@@ -82,6 +91,21 @@ where
     F: Fn(Request) -> Fut + Send + Sync + 'static + Clone,
     Fut: Future<Output = Response> + Send + 'static,
 {
+    serve_with_hooks(listener, identity, token, handler, None).await
+}
+
+/// Like [`serve`], with optional session lifecycle hooks (consent tracking).
+pub async fn serve_with_hooks<F, Fut>(
+    listener: TcpListener,
+    identity: &TlsIdentity,
+    token: &str,
+    handler: F,
+    hooks: Option<SessionHooks>,
+) -> Result<(), TransportError>
+where
+    F: Fn(Request) -> Fut + Send + Sync + 'static + Clone,
+    Fut: Future<Output = Response> + Send + 'static,
+{
     let acceptor = TlsAcceptor::from(Arc::new(identity.server_config()?));
     let token = token.to_string();
     loop {
@@ -92,8 +116,9 @@ where
         let acceptor = acceptor.clone();
         let token = token.clone();
         let handler = handler.clone();
+        let hooks = hooks.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(acceptor, token, handler, stream).await {
+            if let Err(e) = handle_connection(acceptor, token, handler, hooks, stream).await {
                 eprintln!("rcc-agent: connection ended: {e}");
             }
         });
@@ -104,6 +129,7 @@ async fn handle_connection<F, Fut>(
     acceptor: TlsAcceptor,
     token: String,
     handler: F,
+    hooks: Option<SessionHooks>,
     stream: TcpStream,
 ) -> Result<(), TransportError>
 where
@@ -132,6 +158,23 @@ where
         }
     };
     let ws: WebSocketStream<_> = accept_hdr_async_with_config(tls_stream, check, None).await?;
+    // Auth passed: a remote session is now active.
+    if let Some(hooks) = &hooks {
+        (hooks.on_connect)();
+    }
+    let result = run_frames(ws, handler).await;
+    if let Some(hooks) = &hooks {
+        (hooks.on_disconnect)();
+    }
+    result
+}
+
+async fn run_frames<S, F, Fut>(ws: WebSocketStream<S>, handler: F) -> Result<(), TransportError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Response>,
+{
     let (mut sink, mut source) = ws.split();
     while let Some(msg) = source.next().await {
         match msg? {

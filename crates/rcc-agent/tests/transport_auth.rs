@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rcc_core::{codes, methods, Response};
 use rcc_transport::client;
-use rcc_transport::server::{serve, TlsIdentity};
+use rcc_transport::server::{serve, serve_with_hooks, TlsIdentity};
 use rcc_transport::PinStore;
 
 async fn spawn_agent() -> (u16, String, tempdir::TempDir) {
@@ -175,4 +175,71 @@ async fn pin_mismatch_is_refused_on_second_connect() {
         err.to_string().contains("fingerprint mismatch"),
         "unexpected: {err}"
     );
+}
+
+/// Session hooks (M3 consent tracking): on_connect fires after auth passes,
+/// on_disconnect when the connection ends; auth failures fire neither.
+#[tokio::test]
+async fn session_hooks_fire_on_connect_and_disconnect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempdir::TempDir::new();
+    let identity = TlsIdentity::load_or_generate(&dir.path).unwrap();
+    let token = rcc_transport::load_or_generate_token(&dir.path.join("token")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let connects = Arc::new(AtomicUsize::new(0));
+    let disconnects = Arc::new(AtomicUsize::new(0));
+    let hooks = rcc_transport::server::SessionHooks {
+        on_connect: {
+            let c = Arc::clone(&connects);
+            Arc::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            })
+        },
+        on_disconnect: {
+            let d = Arc::clone(&disconnects);
+            Arc::new(move || {
+                d.fetch_add(1, Ordering::SeqCst);
+            })
+        },
+    };
+    let token_for_serve = token.clone();
+    tokio::spawn(async move {
+        let _ = serve_with_hooks(
+            listener,
+            &identity,
+            &token_for_serve,
+            |req| async move { Response::ok(req.id, serde_json::json!({})) },
+            Some(hooks),
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Auth failure: no hook fires.
+    let _ = connect_with_token(port, "wrong-token").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(connects.load(Ordering::SeqCst), 0);
+    assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+
+    // Successful session: connect fires immediately, disconnect on close.
+    let dir2 = tempdir::TempDir::new();
+    let mut outcome = client::connect(
+        &format!("wss://127.0.0.1:{port}"),
+        &token,
+        "test-host",
+        &PinStore::default(),
+        &dir2.path.join("pins.json"),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+    assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+    outcome.connection.close().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(disconnects.load(Ordering::SeqCst), 1);
 }

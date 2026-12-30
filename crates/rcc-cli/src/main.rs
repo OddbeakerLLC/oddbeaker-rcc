@@ -8,7 +8,11 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use rcc_core::{methods, ScreenshotParams};
+use rcc_core::{
+    methods, KeyDirection, KeyParams, Modifier, MouseButton, MouseClickParams,
+    MouseDoubleClickParams, MouseDragParams, MouseMoveParams, Point, ScreenshotParams,
+    ScrollDirection, ScrollParams, TypeTextParams,
+};
 use rcc_transport::{client, PinStore};
 
 #[derive(Parser, Debug)]
@@ -52,14 +56,103 @@ enum Command {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
-    /// Generic JSON-RPC call — interim test client for the input methods
-    /// (mouse_move, mouse_click, mouse_double_click, mouse_drag, scroll,
-    /// key, type_text) until they get dedicated subcommands.
+    /// Generic JSON-RPC call — escape hatch for any method (including future
+    /// ones) without a dedicated subcommand.
     Call {
         /// Method name, e.g. mouse_move.
         method: String,
         /// Params as a JSON object literal, e.g. '{"x":100,"y":200}'.
         params: Option<String>,
+    },
+    /// Move the mouse cursor to absolute coordinates.
+    MouseMove {
+        /// Display id (default: primary).
+        #[arg(long)]
+        display: Option<u64>,
+        /// Absolute screen X coordinate.
+        #[arg(long)]
+        x: i32,
+        /// Absolute screen Y coordinate.
+        #[arg(long)]
+        y: i32,
+    },
+    /// Press/release a mouse button at the current or given position.
+    MouseClick {
+        /// Display id (default: primary).
+        #[arg(long)]
+        display: Option<u64>,
+        /// Absolute screen X coordinate (default: current cursor position).
+        #[arg(long)]
+        x: Option<i32>,
+        /// Absolute screen Y coordinate (default: current cursor position).
+        #[arg(long)]
+        y: Option<i32>,
+        /// left | middle | right (default: left).
+        #[arg(long, value_parser = parse_button, default_value = "left")]
+        button: MouseButton,
+        /// Number of clicks, 1 = single, 2 = double (default: 1).
+        #[arg(long)]
+        count: Option<u32>,
+    },
+    /// Double-click (left button) at the current or given position.
+    MouseDoubleClick {
+        /// Display id (default: primary).
+        #[arg(long)]
+        display: Option<u64>,
+        #[arg(long)]
+        x: Option<i32>,
+        #[arg(long)]
+        y: Option<i32>,
+    },
+    /// Press-hold-move-release drag.
+    MouseDrag {
+        /// Display id (default: primary).
+        #[arg(long)]
+        display: Option<u64>,
+        /// Start point as x,y.
+        #[arg(long, value_parser = parse_point)]
+        from: Point,
+        /// End point as x,y.
+        #[arg(long, value_parser = parse_point)]
+        to: Point,
+        /// left | middle | right (default: left).
+        #[arg(long, value_parser = parse_button, default_value = "left")]
+        button: MouseButton,
+    },
+    /// Scroll by a number of clicks in a direction.
+    Scroll {
+        /// Display id (default: primary).
+        #[arg(long)]
+        display: Option<u64>,
+        /// Absolute screen X coordinate (default: current cursor position).
+        #[arg(long)]
+        x: Option<i32>,
+        /// Absolute screen Y coordinate (default: current cursor position).
+        #[arg(long)]
+        y: Option<i32>,
+        /// Number of scroll clicks (> 0).
+        #[arg(long)]
+        delta: u32,
+        /// up | down | left | right.
+        #[arg(long, value_parser = parse_direction)]
+        direction: ScrollDirection,
+    },
+    /// Send a key event with optional modifiers.
+    Key {
+        /// Key name (X keysym name such as Return, F1, space) or a single character.
+        #[arg(long)]
+        key: String,
+        /// Comma-separated modifiers: ctrl,alt,shift,super.
+        #[arg(long, value_delimiter = ',', value_parser = parse_modifier)]
+        modifiers: Option<Vec<Modifier>>,
+        /// tap | press | release (default: tap).
+        #[arg(long, value_parser = parse_key_direction, default_value = "tap")]
+        direction: KeyDirection,
+    },
+    /// Type a unicode string as if typed on a keyboard.
+    TypeText {
+        /// The text to type.
+        text: String,
     },
 }
 
@@ -83,6 +176,54 @@ fn parse_region(s: &str) -> Result<rcc_core::Region, String> {
         width: w as u32,
         height: h as u32,
     })
+}
+
+fn parse_button(s: &str) -> Result<MouseButton, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "left" => Ok(MouseButton::Left),
+        "middle" => Ok(MouseButton::Middle),
+        "right" => Ok(MouseButton::Right),
+        _ => Err("expected left | middle | right".into()),
+    }
+}
+
+fn parse_direction(s: &str) -> Result<ScrollDirection, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "up" => Ok(ScrollDirection::Up),
+        "down" => Ok(ScrollDirection::Down),
+        "left" => Ok(ScrollDirection::Left),
+        "right" => Ok(ScrollDirection::Right),
+        _ => Err("expected up | down | left | right".into()),
+    }
+}
+
+fn parse_key_direction(s: &str) -> Result<KeyDirection, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "tap" => Ok(KeyDirection::Tap),
+        "press" => Ok(KeyDirection::Press),
+        "release" => Ok(KeyDirection::Release),
+        _ => Err("expected tap | press | release".into()),
+    }
+}
+
+fn parse_modifier(s: &str) -> Result<Modifier, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Ok(Modifier::Ctrl),
+        "alt" => Ok(Modifier::Alt),
+        "shift" => Ok(Modifier::Shift),
+        "super" | "win" | "cmd" => Ok(Modifier::Super),
+        _ => Err("expected ctrl | alt | shift | super".into()),
+    }
+}
+
+fn parse_point(s: &str) -> Result<Point, String> {
+    let parts: Vec<_> = s.split(',').map(str::trim).collect();
+    if parts.len() != 2 {
+        return Err("expected x,y".into());
+    }
+    let x = parts[0].parse::<i32>().map_err(|e| format!("bad x: {e}"))?;
+    let y = parts[1].parse::<i32>().map_err(|e| format!("bad y: {e}"))?;
+    Ok(Point { x, y })
 }
 
 fn read_token(path: Option<&PathBuf>) -> Result<String, String> {
@@ -152,6 +293,84 @@ async fn run() -> Result<(), String> {
             };
             conn.call(method, params).await
         }
+        Command::MouseMove { display, x, y } => {
+            let params = MouseMoveParams {
+                display: *display,
+                x: *x,
+                y: *y,
+            };
+            call_params(&mut conn, methods::MOUSE_MOVE, &params).await
+        }
+        Command::MouseClick {
+            display,
+            x,
+            y,
+            button,
+            count,
+        } => {
+            let params = MouseClickParams {
+                display: *display,
+                x: *x,
+                y: *y,
+                button: *button,
+                count: *count,
+            };
+            call_params(&mut conn, methods::MOUSE_CLICK, &params).await
+        }
+        Command::MouseDoubleClick { display, x, y } => {
+            let params = MouseDoubleClickParams {
+                display: *display,
+                x: *x,
+                y: *y,
+            };
+            call_params(&mut conn, methods::MOUSE_DOUBLE_CLICK, &params).await
+        }
+        Command::MouseDrag {
+            display,
+            from,
+            to,
+            button,
+        } => {
+            let params = MouseDragParams {
+                display: *display,
+                from: *from,
+                to: *to,
+                button: Some(*button),
+            };
+            call_params(&mut conn, methods::MOUSE_DRAG, &params).await
+        }
+        Command::Scroll {
+            display,
+            x,
+            y,
+            delta,
+            direction,
+        } => {
+            let params = ScrollParams {
+                display: *display,
+                x: *x,
+                y: *y,
+                delta: *delta,
+                direction: *direction,
+            };
+            call_params(&mut conn, methods::SCROLL, &params).await
+        }
+        Command::Key {
+            key,
+            modifiers,
+            direction,
+        } => {
+            let params = KeyParams {
+                key: key.clone(),
+                modifiers: modifiers.clone(),
+                direction: Some(*direction),
+            };
+            call_params(&mut conn, methods::KEY, &params).await
+        }
+        Command::TypeText { text } => {
+            let params = TypeTextParams { text: text.clone() };
+            call_params(&mut conn, methods::TYPE_TEXT, &params).await
+        }
     }
     .map_err(|e| e.to_string())?;
 
@@ -183,6 +402,17 @@ async fn run() -> Result<(), String> {
         _ => println!("{}", serde_json::to_string_pretty(&result).unwrap()),
     }
     Ok(())
+}
+
+/// Serialize typed params and issue one RPC call.
+async fn call_params<P: serde::Serialize>(
+    conn: &mut rcc_transport::client::Connection,
+    method: &str,
+    params: &P,
+) -> Result<rcc_core::Response, rcc_transport::TransportError> {
+    let value = serde_json::to_value(params)
+        .map_err(|e| rcc_transport::TransportError::Protocol(format!("serialize params: {e}")))?;
+    conn.call(method, Some(value)).await
 }
 
 fn host_key_of(url: &str) -> Result<String, String> {
@@ -275,5 +505,89 @@ mod tests {
             }
         );
         assert!(parse_region("1,2,3").is_err());
+    }
+
+    #[test]
+    fn button_parser() {
+        assert_eq!(parse_button("left").unwrap(), MouseButton::Left);
+        assert_eq!(parse_button("RIGHT").unwrap(), MouseButton::Right);
+        assert_eq!(parse_button("middle").unwrap(), MouseButton::Middle);
+        assert!(parse_button("up").is_err());
+        assert!(parse_button("").is_err());
+    }
+
+    #[test]
+    fn direction_parser() {
+        assert_eq!(parse_direction("up").unwrap(), ScrollDirection::Up);
+        assert_eq!(parse_direction("Down").unwrap(), ScrollDirection::Down);
+        assert_eq!(parse_direction("left").unwrap(), ScrollDirection::Left);
+        assert_eq!(parse_direction("right").unwrap(), ScrollDirection::Right);
+        assert!(parse_direction("north").is_err());
+    }
+
+    #[test]
+    fn key_direction_parser() {
+        assert_eq!(parse_key_direction("tap").unwrap(), KeyDirection::Tap);
+        assert_eq!(parse_key_direction("PRESS").unwrap(), KeyDirection::Press);
+        assert_eq!(
+            parse_key_direction("release").unwrap(),
+            KeyDirection::Release
+        );
+        assert!(parse_key_direction("hold").is_err());
+    }
+
+    #[test]
+    fn modifier_parser() {
+        assert_eq!(parse_modifier("ctrl").unwrap(), Modifier::Ctrl);
+        assert_eq!(parse_modifier("control").unwrap(), Modifier::Ctrl);
+        assert_eq!(parse_modifier("Alt").unwrap(), Modifier::Alt);
+        assert_eq!(parse_modifier("shift").unwrap(), Modifier::Shift);
+        assert_eq!(parse_modifier("super").unwrap(), Modifier::Super);
+        assert_eq!(parse_modifier("win").unwrap(), Modifier::Super);
+        assert!(parse_modifier("hyper").is_err());
+    }
+
+    #[test]
+    fn point_parser() {
+        assert_eq!(parse_point("100, 200").unwrap(), Point { x: 100, y: 200 });
+        assert_eq!(parse_point("-5,0").unwrap(), Point { x: -5, y: 0 });
+        assert!(parse_point("1,2,3").is_err());
+        assert!(parse_point("a,b").is_err());
+    }
+
+    #[test]
+    fn input_params_serialize_to_protocol_shapes() {
+        // The dedicated subcommands must produce exactly the wire shapes the
+        // generic `call` subcommand used before them.
+        let click = MouseClickParams {
+            display: None,
+            x: Some(10),
+            y: Some(20),
+            button: MouseButton::Left,
+            count: Some(2),
+        };
+        assert_eq!(
+            serde_json::to_value(&click).unwrap(),
+            serde_json::json!({"x": 10, "y": 20, "button": "left", "count": 2})
+        );
+        let key = KeyParams {
+            key: "Return".into(),
+            modifiers: Some(vec![Modifier::Ctrl, Modifier::Shift]),
+            direction: Some(KeyDirection::Tap),
+        };
+        assert_eq!(
+            serde_json::to_value(&key).unwrap(),
+            serde_json::json!({"key": "Return", "modifiers": ["ctrl", "shift"], "direction": "tap"})
+        );
+        let drag = MouseDragParams {
+            display: Some(1),
+            from: Point { x: 0, y: 0 },
+            to: Point { x: 30, y: 40 },
+            button: Some(MouseButton::Right),
+        };
+        assert_eq!(
+            serde_json::to_value(&drag).unwrap(),
+            serde_json::json!({"display": 1, "from": {"x": 0, "y": 0}, "to": {"x": 30, "y": 40}, "button": "right"})
+        );
     }
 }
