@@ -25,19 +25,21 @@ pub trait PlatformBackend: Send + Sync {
 pub fn backend() -> Box<dyn PlatformBackend> {
     #[cfg(target_os = "linux")]
     return Box::new(x11::X11Backend);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    return Box::new(windows_backend::WindowsBackend);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     return Box::new(stub::StubBackend);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn unsupported(what: &str) -> RpcError {
     RpcError::new(
-        codes::UNSUPPORTED,
-        format!("{what} is not implemented on this platform yet (M1 ships Linux/X11 capture)"),
+        rcc_core::codes::UNSUPPORTED,
+        format!("{what} is not implemented on this platform yet"),
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod stub {
     use super::*;
 
@@ -74,5 +76,11 @@ mod stub {
     }
 }
 
+// The Windows backend is the only consumer, but the module stays compiled on
+// every platform so its pure logic is unit-tested in CI on Linux.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod win_input;
+#[cfg(target_os = "windows")]
+mod windows_backend;
 #[cfg(target_os = "linux")]
 mod x11;
