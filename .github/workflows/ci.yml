@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: build
+        run: cargo build --workspace
+      - name: test
+        run: cargo test --workspace
+
+  linux-x11-injection:
+    # Linux/X11 is the dev/testing platform: Xvfb gives real injection tests
+    # from M1/M2 onward (XTest input, XShm capture). Placeholder job so the
+    # matrix and Xvfb wiring exist from M0.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: install Xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb libx11-dev libxtst-dev
+      - name: build
+        run: cargo build --workspace
+      - name: test under Xvfb
+        run: xvfb-run -a cargo test --workspace

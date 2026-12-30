@@ -1,0 +1,10 @@
+[package]
+name = "rcc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Transport-agnostic protocol types and shared logic for oddbeaker-rcc (no platform code)."
+
+[dependencies]

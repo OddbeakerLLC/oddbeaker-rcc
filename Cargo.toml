@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rcc-core",
+    "crates/rcc-agent",
+    "crates/rcc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/OddbeakerLLC/oddbeaker-rcc"
+authors = ["Oddbeaker LLC"]
+
+[workspace.dependencies]
+rcc-core = { path = "crates/rcc-core" }
+
+[profile.release]
+lto = "thin"
+strip = true

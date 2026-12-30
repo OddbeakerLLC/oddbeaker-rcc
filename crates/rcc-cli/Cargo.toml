@@ -1,0 +1,11 @@
+[package]
+name = "rcc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "RCC client CLI: JSON-RPC client for any agent or script (agent-agnostic)."
+
+[dependencies]
+rcc-core = { workspace = true }
