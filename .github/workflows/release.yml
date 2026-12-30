@@ -1,0 +1,82 @@
+name: release
+
+# Build release binaries and attach them to a GitHub Release.
+# Triggered by pushing a v* tag (or manually via workflow_dispatch).
+# Also mirrors the zips to the `dist` branch (artifacts-only, orphan commits)
+# so they are fetchable over plain git.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: build
+        run: cargo build --release --target ${{ matrix.target }} --workspace
+      - name: package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/rcc-agent.exe,target/${{ matrix.target }}/release/rcc-cli.exe -DestinationPath rcc-${{ matrix.target }}.zip
+      - name: package (linux)
+        if: runner.os == 'Linux'
+        run: (cd target/${{ matrix.target }}/release && zip ../../rcc-${{ matrix.target }}.zip rcc-agent rcc-cli)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcc-${{ matrix.target }}
+          path: rcc-${{ matrix.target }}.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: list artifacts
+        run: ls -la
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: rcc-*.zip
+          body: |
+            RCC release binaries.
+
+            - `rcc-x86_64-pc-windows-msvc.zip` — Windows x86_64: `rcc-agent.exe` + `rcc-cli.exe`
+            - `rcc-x86_64-unknown-linux-gnu.zip` — Linux x86_64: `rcc-agent` + `rcc-cli`
+
+            Unzip, run `rcc-agent --print-token` to get the pairing token, start
+            `rcc-agent` (add `--listen 0.0.0.0:9381` for remote clients), then
+            `rcc-cli --url wss://<host>:9381 --token-file token.txt ping`.
+      - name: mirror to dist branch
+        shell: bash
+        run: |
+          mkdir -p dist
+          for z in rcc-*.zip; do
+            t="${z#rcc-}"; t="${t%.zip}"
+            mkdir -p "dist/$t"
+            unzip -o "$z" -d "dist/$t"
+          done
+          git config user.name "release-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout --orphan dist
+          git rm -rf --quiet . 2>/dev/null || true
+          git add -f dist
+          git commit -m "dist artifacts for ${GITHUB_REF_NAME} [skip ci]"
+          git push --force origin dist
