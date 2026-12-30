@@ -11,6 +11,7 @@ v1 scope is exactly three capabilities, no more:
 ## Layout
 
 - `crates/rcc-core` — protocol types, transport-agnostic shared logic (no platform code).
+- `crates/rcc-transport` — shared TLS WebSocket transport: agent listener (self-signed cert, token auth in the upgrade handshake) and client (TOFU cert pinning, request/response calls).
 - `crates/rcc-agent` — daemon that runs on the **controlled** machine; owns screen capture and input injection behind one platform-backend trait (Windows SendInput / macOS CGEvent / Linux X11 XTest).
 - `crates/rcc-cli` — thin client CLI speaking the JSON-RPC protocol; usable by any agent or script.
 - `protocol/PROTOCOL.md` — the client ↔ agent wire protocol (JSON-RPC 2.0). Agent-agnostic: BizAgent via MCP is one client, but any agent (Hermes, OpenClaw, plain scripts) is first-class.
