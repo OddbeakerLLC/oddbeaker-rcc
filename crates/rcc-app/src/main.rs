@@ -98,35 +98,99 @@ fn save_mode(data_dir: &std::path::Path, mode: ControlMode) -> Result<(), String
         .map_err(|e| e.to_string())
 }
 
+/// Best-effort LAN IP address of this machine: the source address the OS
+/// would pick to reach the internet. A UDP `connect` only performs a route
+/// lookup — no packet is sent. `None` when there is no usable route.
+fn local_lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+/// Split a `wss://host:port` URL into (host, port). Handles bracketed IPv6
+/// hosts; returns `None` for anything it does not understand.
+fn split_ws_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("wss://")?;
+    if let Some(stripped) = rest.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        let port = stripped[end + 1..].strip_prefix(':')?;
+        return Some((format!("[{}]", &stripped[..end]), port.to_string()));
+    }
+    let (host, port) = rest.split_once(':')?;
+    Some((host.to_string(), port.to_string()))
+}
+
+/// The URL the copy-prompt presents as the primary target. Hostnames often do
+/// not resolve across a LAN, so the machine's LAN IP is preferred when known;
+/// without one, a placeholder the user substitutes is used. Loopback URLs pass
+/// through unchanged (remote control is not possible then anyway).
+fn prompt_target_url(url: &str, lan_ip: Option<&str>) -> String {
+    let Some((host, port)) = split_ws_url(url) else {
+        return url.to_string();
+    };
+    if matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost" | "[::1]") {
+        return url.to_string();
+    }
+    match lan_ip {
+        Some(ip) => format!("wss://{ip}:{port}"),
+        None => format!("wss://<target-ip>:{port}"),
+    }
+}
+
 /// The ready-to-paste prompt for the user's AI agent on the controlling
 /// machine: real address, real token, real cert fingerprint (TOFU pin).
-/// Ordered so the agent knows what to do first (pair), then how to verify,
-/// then how to drive the machine.
-fn agent_prompt_text(url: &str, token: &str, fingerprint: &str) -> String {
-    format!(
-        "I want you to control my computer using RCC (remote computer control). Follow the steps below in order.\n\
-         \n\
-         STEP 1 — Pair with my computer (one-time setup)\n\
-         On your machine, run:\n\
-         \x20   rcc-cli setup --url {url}\n\
-         When it asks for a pairing token, enter exactly this:\n\
-         \x20   {token}\n\
-         The connection uses a self-signed TLS certificate. When setup finishes it prints the certificate fingerprint it pinned; check that it matches this expected SHA-256 fingerprint:\n\
-         \x20   {fingerprint}\n\
-         If what was pinned does not match, do not use the connection — stop and tell me.\n\
-         \n\
-         STEP 2 — Verify the connection\n\
-         Run the RCC ping tool. A successful reply confirms pairing works.\n\
-         \n\
-         STEP 3 — Control my computer\n\
-         Use the RCC tools to see and operate my screen:\n\
-         \x20- list_displays: list my monitors and their sizes\n\
-         \x20- screenshot: capture the screen so you can see it\n\
-         \x20- mouse_move, mouse_click, mouse_double_click, mouse_drag, scroll: mouse control\n\
-         \x20- key, type_text: keyboard input\n\
-         \n\
-         Treat the pairing token as a secret: never print, log, or share it."
-    )
+/// Ordered so the agent knows what to do first (install rcc-cli if missing,
+/// pair), then how to verify, then how to drive the machine.
+fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str, fingerprint: &str) -> String {
+    let target = prompt_target_url(url, lan_ip);
+    let mut lines: Vec<String> = vec![
+        "I want you to control my computer using RCC (remote computer control). Follow the steps below in order.".to_string(),
+        String::new(),
+        "STEP 1 — Pair with my computer (one-time setup)".to_string(),
+        "rcc-cli is a small command-line tool; if you do not have it yet, install it first:".to_string(),
+        "- Download a release for your platform from https://github.com/OddbeakerLLC/oddbeaker-rcc/releases (Windows: rcc-x86_64-pc-windows-msvc.zip contains rcc-cli.exe; Linux: rcc-x86_64-unknown-linux-gnu.zip or the .deb package).".to_string(),
+        "- Or build from source: git clone https://github.com/OddbeakerLLC/oddbeaker-rcc && cd oddbeaker-rcc && cargo build --release -p rcc-cli (the binary lands at target/release/rcc-cli).".to_string(),
+        "On your machine, run:".to_string(),
+        format!("    rcc-cli setup --url {target}"),
+    ];
+    if target.contains("<target-ip>") {
+        lines.push(
+            "Replace <target-ip> with this computer's IP address on your network (run `ipconfig` on Windows or `ip addr` on Linux/macOS on my machine to find it).".to_string(),
+        );
+    }
+    // Hostname alternative: only worth mentioning when the host is a name
+    // (not an IP literal) and the primary form is not that hostname already.
+    if let Some((host, port)) = split_ws_url(url) {
+        let hostname_url = format!("wss://{host}:{port}");
+        if host.parse::<std::net::IpAddr>().is_err()
+            && host != "localhost"
+            && hostname_url != target
+        {
+            lines.push(format!(
+                "If your network resolves hostnames, {hostname_url} also works."
+            ));
+        }
+    }
+    lines.extend([
+        "When it asks for a pairing token, enter exactly this:".to_string(),
+        format!("    {token}"),
+        "The connection uses a self-signed TLS certificate. When setup finishes it prints the certificate fingerprint it pinned; check that it matches this expected SHA-256 fingerprint:".to_string(),
+        format!("    {fingerprint}"),
+        "If what was pinned does not match, do not use the connection — stop and tell me.".to_string(),
+        String::new(),
+        "STEP 2 — Verify the connection".to_string(),
+        "Run the RCC ping tool. A successful reply confirms pairing works.".to_string(),
+        String::new(),
+        "STEP 3 — Control my computer".to_string(),
+        "Use the RCC tools to see and operate my screen:".to_string(),
+        "- list_displays: list my monitors and their sizes".to_string(),
+        "- screenshot: capture the screen so you can see it".to_string(),
+        "- mouse_move, mouse_click, mouse_double_click, mouse_drag, scroll: mouse control".to_string(),
+        "- key, type_text: keyboard input".to_string(),
+        String::new(),
+        "Treat the pairing token as a secret: never print, log, or share it.".to_string(),
+    ]);
+    lines.join("\n")
 }
 
 fn main() -> eframe::Result<()> {
@@ -596,10 +660,11 @@ impl eframe::App for RccApp {
         // can record a note without borrowing conflicts.
         let conn = self.agent.as_ref().map(|a| {
             let url = a.url();
+            let lan_ip = local_lan_ip();
             (
                 url.clone(),
                 setup_command(&url),
-                agent_prompt_text(&url, a.token(), a.fingerprint()),
+                agent_prompt_text(&url, lan_ip.as_deref(), a.token(), a.fingerprint()),
             )
         });
         egui::CollapsingHeader::new("Connect from another computer")
@@ -823,20 +888,35 @@ mod tests {
     #[test]
     fn agent_prompt_carries_the_real_address_token_and_fingerprint() {
         let prompt = agent_prompt_text(
-            "wss://192.168.40.53:9381",
+            "wss://oddbaker-03:9381",
+            Some("192.168.40.53"),
             "abc123token",
             "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:AA",
         );
-        assert!(prompt.contains("wss://192.168.40.53:9381"), "{prompt}");
-        assert!(prompt.contains("abc123token"), "{prompt}");
-        assert!(prompt.contains("AA:BB:CC"), "{prompt}");
+        // The LAN IP form is the primary target URL.
         assert!(
             prompt.contains("rcc-cli setup --url wss://192.168.40.53:9381"),
             "{prompt}"
         );
-        // No placeholders left behind.
+        assert!(prompt.contains("abc123token"), "{prompt}");
+        assert!(prompt.contains("AA:BB:CC"), "{prompt}");
+        // No placeholders left behind when the LAN IP is known.
         assert!(!prompt.contains('<'), "{prompt}");
         assert!(!prompt.contains('>'), "{prompt}");
+        // The hostname form is offered as an optional alternative.
+        assert!(
+            prompt.contains("wss://oddbaker-03:9381 also works"),
+            "{prompt}"
+        );
+        // rcc-cli install instructions are present.
+        assert!(
+            prompt.contains("https://github.com/OddbeakerLLC/oddbeaker-rcc/releases"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("cargo build --release -p rcc-cli"),
+            "{prompt}"
+        );
         // Steps appear in order: pair (with token + fingerprint) → verify → control.
         let pair = prompt.find("STEP 1").expect("step 1");
         let verify = prompt.find("STEP 2").expect("step 2");
@@ -850,6 +930,65 @@ mod tests {
         assert!(prompt.contains("does not match"), "{prompt}");
         // Secret-handling note present.
         assert!(prompt.contains("never print, log, or share"), "{prompt}");
+    }
+
+    #[test]
+    fn agent_prompt_without_a_lan_ip_uses_a_substitutable_placeholder() {
+        let prompt = agent_prompt_text("wss://oddbaker-03:9381", None, "abc123token", "AA:BB:CC");
+        assert!(
+            prompt.contains("rcc-cli setup --url wss://<target-ip>:9381"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Replace <target-ip> with this computer's IP address"),
+            "{prompt}"
+        );
+        // The hostname form is still offered as an alternative.
+        assert!(
+            prompt.contains("wss://oddbaker-03:9381 also works"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn agent_prompt_keeps_a_loopback_url_unchanged() {
+        let prompt = agent_prompt_text(
+            "wss://127.0.0.1:9381",
+            Some("192.168.40.53"),
+            "abc123token",
+            "AA:BB:CC",
+        );
+        assert!(
+            prompt.contains("rcc-cli setup --url wss://127.0.0.1:9381"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("<target-ip>"), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_target_url_prefers_the_lan_ip_and_passes_loopback_through() {
+        assert_eq!(
+            prompt_target_url("wss://oddbaker-03:9381", Some("10.0.0.5")),
+            "wss://10.0.0.5:9381"
+        );
+        assert_eq!(
+            prompt_target_url("wss://oddbaker-03:9381", None),
+            "wss://<target-ip>:9381"
+        );
+        assert_eq!(
+            prompt_target_url("wss://127.0.0.1:9381", Some("10.0.0.5")),
+            "wss://127.0.0.1:9381"
+        );
+        // An IP-based URL stays as-is (no hostname note needed downstream).
+        assert_eq!(
+            prompt_target_url("wss://192.168.40.53:9381", Some("192.168.40.53")),
+            "wss://192.168.40.53:9381"
+        );
+        // Unparseable URLs pass through untouched.
+        assert_eq!(
+            prompt_target_url("wss://weird", Some("10.0.0.5")),
+            "wss://weird"
+        );
     }
 
     #[test]
