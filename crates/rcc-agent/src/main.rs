@@ -91,6 +91,9 @@ fn main() {
     #[cfg(target_os = "macos")]
     rcc_agent::backend::check_tcc_permissions();
 
+    // `mut` is only exercised on non-macOS (`handle.wait()`); on macOS the
+    // main thread is taken over by the AppKit indicator loop instead.
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut handle = rcc_agent::server::start_agent(AgentConfig {
         listen,
         data_dir: dir,
