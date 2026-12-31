@@ -45,8 +45,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([460.0, 480.0])
-            .with_min_inner_size([380.0, 380.0])
+            .with_inner_size([520.0, 580.0])
+            .with_min_inner_size([420.0, 460.0])
             .with_icon(egui::IconData {
                 width: 32,
                 height: 32,
@@ -57,8 +57,35 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RCC",
         options,
-        Box::new(move |_cc| Ok(Box::new(RccApp::new(data_dir, listen)))),
+        Box::new(move |cc| {
+            apply_style(&cc.egui_ctx);
+            Ok(Box::new(RccApp::new(data_dir, listen)))
+        }),
     )
+}
+
+/// High-contrast dark theme. egui's defaults are mid-gray text (gray 140) on
+/// near-black (gray 27) at 13 px — barely readable, which is exactly what the
+/// operator flagged on Windows. Pin a near-white text color, larger font
+/// sizes, and force the dark theme so a light-system-theme machine can never
+/// pair bright text with a light background.
+fn apply_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|style| {
+        style.text_styles = [
+            (egui::TextStyle::Heading, egui::FontId::proportional(22.0)),
+            (egui::TextStyle::Body, egui::FontId::proportional(16.0)),
+            (egui::TextStyle::Button, egui::FontId::proportional(16.0)),
+            (egui::TextStyle::Monospace, egui::FontId::monospace(14.0)),
+            (egui::TextStyle::Small, egui::FontId::proportional(13.0)),
+        ]
+        .into();
+        let visuals = &mut style.visuals;
+        visuals.override_text_color = Some(egui::Color32::from_rgb(232, 236, 241));
+        // Slightly cooler panel background so bright text pops.
+        visuals.panel_fill = egui::Color32::from_rgb(24, 27, 32);
+        visuals.window_fill = egui::Color32::from_rgb(24, 27, 32);
+    });
 }
 
 struct RccApp {
@@ -68,6 +95,8 @@ struct RccApp {
     enabled: bool,
     reveal_token: bool,
     message: Option<String>,
+    /// Whether `message` is an error (red) or an informational note (amber).
+    message_is_error: bool,
     last_audit: Option<String>,
     last_refresh: Option<Instant>,
     tray: Option<Tray>,
@@ -100,6 +129,7 @@ impl RccApp {
             enabled: false,
             reveal_token: false,
             message: None,
+            message_is_error: false,
             last_audit: None,
             last_refresh: None,
             hide_on_close: tray.is_some(),
@@ -113,6 +143,18 @@ impl RccApp {
         app
     }
 
+    /// Record an informational status note (amber).
+    fn note(&mut self, msg: impl Into<String>) {
+        self.message = Some(msg.into());
+        self.message_is_error = false;
+    }
+
+    /// Record an error message (red).
+    fn fault(&mut self, msg: impl Into<String>) {
+        self.message = Some(msg.into());
+        self.message_is_error = true;
+    }
+
     fn enable(&mut self) {
         match start_agent(AgentConfig {
             listen: self.listen,
@@ -122,10 +164,11 @@ impl RccApp {
                 self.agent = Some(handle);
                 self.enabled = true;
                 self.message = None;
+                self.message_is_error = false;
             }
             Err(e) => {
                 self.enabled = false;
-                self.message = Some(format!("Could not start control: {e}"));
+                self.fault(describe_start_failure(self.listen, &e));
             }
         }
     }
@@ -157,7 +200,7 @@ impl RccApp {
         }
         match autostart::set_enabled(on) {
             Ok(()) => self.launch_at_login = on,
-            Err(e) => self.message = Some(e.to_string()),
+            Err(e) => self.fault(e.to_string()),
         }
     }
 
@@ -166,19 +209,19 @@ impl RccApp {
         match regenerate_token(&self.data_dir) {
             Ok(_) => {
                 self.enable();
-                self.message = Some(
+                self.note(
                     "New pairing token generated — connected clients must re-pair.".to_string(),
                 );
             }
             Err(e) => {
-                self.message = Some(format!("Token regeneration failed: {e}"));
+                self.fault(format!("Token regeneration failed: {e}"));
             }
         }
     }
 
     fn export_bundle(&mut self) {
         let Some(agent) = &self.agent else {
-            self.message = Some("Enable control first.".to_string());
+            self.fault("Enable control first.");
             return;
         };
         let path = self.data_dir.join("handoff.json");
@@ -187,12 +230,12 @@ impl RccApp {
             agent.handoff_bundle().to_json_pretty().as_bytes(),
         ) {
             Ok(()) => {
-                self.message = Some(format!(
+                self.note(format!(
                     "Handoff bundle written to {} (0600)",
                     path.display()
                 ));
             }
-            Err(e) => self.message = Some(format!("Bundle export failed: {e}")),
+            Err(e) => self.fault(format!("Bundle export failed: {e}")),
         }
     }
 
@@ -241,7 +284,7 @@ impl eframe::App for RccApp {
                 TrayAction::CopyToken => {
                     if let Some(agent) = &self.agent {
                         ctx.copy_text(agent.token().to_string());
-                        self.message = Some("Pairing token copied to the clipboard.".to_string());
+                        self.note("Pairing token copied to the clipboard.");
                     }
                 }
                 TrayAction::ShowWindow => {
@@ -277,21 +320,21 @@ impl eframe::App for RccApp {
         ui.heading("RCC — Remote Computer Control");
         ui.add_space(8.0);
 
-        // Control toggle.
+        // Control toggle: a full-width status banner with state coloring
+        // (green = enabled, neutral = disabled) and white text for contrast.
+        let (label, fill) = if self.enabled {
+            ("⏻  Control: ENABLED", egui::Color32::from_rgb(25, 105, 55))
+        } else {
+            ("⏻  Control: DISABLED", egui::Color32::from_rgb(66, 70, 77))
+        };
         let toggle = ui.add(
             egui::Button::new(
-                if self.enabled {
-                    egui::RichText::new("⏻  Control: ENABLED")
-                        .heading()
-                        .color(egui::Color32::from_rgb(46, 160, 67))
-                } else {
-                    egui::RichText::new("⏻  Control: DISABLED")
-                        .heading()
-                        .color(egui::Color32::from_rgb(160, 160, 160))
-                }
-                .heading(),
+                egui::RichText::new(label)
+                    .heading()
+                    .color(egui::Color32::WHITE),
             )
-            .min_size(egui::vec2(ui.available_width(), 44.0)),
+            .fill(fill)
+            .min_size(egui::vec2(ui.available_width(), 48.0)),
         );
         if toggle.clicked() {
             self.toggle(!self.enabled);
@@ -336,7 +379,12 @@ impl eframe::App for RccApp {
         }
         if let Some(msg) = &self.message {
             ui.add_space(4.0);
-            ui.colored_label(egui::Color32::from_rgb(230, 170, 60), msg);
+            let color = if self.message_is_error {
+                egui::Color32::from_rgb(255, 138, 128)
+            } else {
+                egui::Color32::from_rgb(255, 205, 120)
+            };
+            ui.colored_label(color, egui::RichText::new(msg.clone()));
         }
         ui.add_space(12.0);
         ui.separator();
@@ -363,11 +411,11 @@ impl eframe::App for RccApp {
             ui.horizontal(|ui| {
                 if ui.button("Copy token").clicked() {
                     ctx.copy_text(token.clone());
-                    self.message = Some("Pairing token copied to the clipboard.".to_string());
+                    self.note("Pairing token copied to the clipboard.");
                 }
                 if ui.button("Copy consumer snippet").clicked() {
                     ctx.copy_text(self.consumer_snippet());
-                    self.message = Some("Consumer snippet copied to the clipboard.".to_string());
+                    self.note("Consumer snippet copied to the clipboard.");
                 }
             });
             ui.horizontal(|ui| {
@@ -402,6 +450,46 @@ impl eframe::App for RccApp {
     }
 }
 
+/// Human-friendly explanation for a failed agent start. The overwhelmingly
+/// common failure is the listen port already bound — typically a second RCC
+/// instance (or a headless `rcc-agent`) — which otherwise surfaces as a raw
+/// OS bind error ("os error 10048" on Windows). When a bind-shaped error
+/// occurs, probe the port: if another rcc-agent answers, say so plainly.
+fn describe_start_failure(listen: std::net::SocketAddr, err: &str) -> String {
+    let bind_shaped = err.contains("bind")
+        || err.contains("already in use")
+        || err.contains("Only one usage of each socket address");
+    if bind_shaped && probe_for_agent(listen) {
+        return format!(
+            "Another RCC agent is already running on this machine (port {} is in use), \
+             so control stays off here. Quit the other RCC (tray icon → Quit), \
+             then press the toggle in this window to take over.",
+            listen.port()
+        );
+    }
+    format!("Could not start control: {err}")
+}
+
+/// Synchronously probe `listen` for a live rcc-agent (TLS + unauthenticated
+/// upgrade; the protocol 401 identifies an rcc-agent). Runs a throwaway
+/// current-thread tokio runtime; bounded by a short timeout so a foreign
+/// service squatting on the port cannot hang the UI for long.
+fn probe_for_agent(listen: std::net::SocketAddr) -> bool {
+    let url = format!("wss://{listen}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let Ok(runtime) = runtime else {
+        return false;
+    };
+    runtime.block_on(async move {
+        matches!(
+            rcc_transport::client::probe_agent(&url, std::time::Duration::from_secs(2)).await,
+            Ok(rcc_transport::client::Probe::Agent { .. })
+        )
+    })
+}
+
 /// Last audit-log entry as a short human string (`ts method`), or None.
 fn read_last_audit(path: &std::path::Path) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
@@ -415,4 +503,59 @@ fn read_last_audit(path: &std::path::Path) -> Option<String> {
         " (error)"
     };
     Some(format!("{ts} {method}{outcome}"))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Grab a free loopback port (bind + drop; tiny race window is fine).
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    #[test]
+    fn non_bind_failure_is_reported_verbatim() {
+        let msg = describe_start_failure(
+            "127.0.0.1:9381".parse().unwrap(),
+            "create data dir: permission denied",
+        );
+        assert!(msg.contains("Could not start control"));
+        assert!(msg.contains("permission denied"));
+    }
+
+    #[test]
+    fn bind_failure_with_no_agent_still_shows_the_raw_error() {
+        let port = free_port();
+        let msg = describe_start_failure(
+            format!("127.0.0.1:{port}").parse().unwrap(),
+            &format!("bind 127.0.0.1:{port}: Only one usage of each socket address is normally permitted. (os error 10048)"),
+        );
+        assert!(msg.contains("Could not start control"));
+        assert!(msg.contains("os error 10048"));
+    }
+
+    #[test]
+    fn bind_failure_with_a_live_agent_gets_the_friendly_message() {
+        let port = free_port();
+        let dir = std::env::temp_dir().join(format!("rcc-app-probe-test-{}", std::process::id()));
+        let mut handle = start_agent(AgentConfig {
+            listen: format!("127.0.0.1:{port}").parse().unwrap(),
+            data_dir: dir,
+        })
+        .expect("agent starts");
+        let msg = describe_start_failure(
+            format!("127.0.0.1:{port}").parse().unwrap(),
+            &format!("bind 127.0.0.1:{port}: Only one usage of each socket address is normally permitted. (os error 10048)"),
+        );
+        handle.stop();
+        assert!(
+            msg.contains("Another RCC agent is already running"),
+            "{msg}"
+        );
+        assert!(!msg.contains("os error"), "{msg}");
+    }
 }
