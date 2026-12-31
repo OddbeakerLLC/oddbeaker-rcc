@@ -4,6 +4,10 @@
 //! CI runs the whole suite under `xvfb-run`, where this test exercises real
 //! capture against a virtual display.
 
+// X11-only: x11rb and the X11 backend are linux target dependencies, so
+// this test target compiles to nothing on windows/macos (CI --all-targets).
+#![cfg(target_os = "linux")]
+
 use rcc_agent::backend::backend;
 use rcc_core::{ImageFormat, Region, ScreenshotParams};
 

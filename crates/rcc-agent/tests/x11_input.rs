@@ -6,6 +6,9 @@
 //! QueryPointer, and clicks/keys are verified by the events a test window
 //! actually receives.
 
+// X11-only: x11rb and the X11 backend are linux target dependencies, so
+// this test target compiles to nothing on windows/macos (CI --all-targets).
+#![cfg(target_os = "linux")]
 #![cfg(target_os = "linux")]
 
 use std::sync::{Mutex, MutexGuard};
