@@ -100,17 +100,32 @@ fn save_mode(data_dir: &std::path::Path, mode: ControlMode) -> Result<(), String
 
 /// The ready-to-paste prompt for the user's AI agent on the controlling
 /// machine: real address, real token, real cert fingerprint (TOFU pin).
+/// Ordered so the agent knows what to do first (pair), then how to verify,
+/// then how to drive the machine.
 fn agent_prompt_text(url: &str, token: &str, fingerprint: &str) -> String {
     format!(
-        "Please control my computer via RCC (remote computer control).\n\
-         Connect to: {url}\n\
-         Pairing token: {token}\n\
-         The TLS certificate is self-signed — on first connect, pin its \
-         SHA-256 fingerprint: {fingerprint}\n\
-         Easiest setup: run `rcc-cli setup --url {url}` on your machine and \
-         paste the pairing token when prompted. After that, use the RCC \
-         tools (ping, list_displays, screenshot, mouse/keyboard input) to \
-         control this computer."
+        "I want you to control my computer using RCC (remote computer control). Follow the steps below in order.\n\
+         \n\
+         STEP 1 — Pair with my computer (one-time setup)\n\
+         On your machine, run:\n\
+         \x20   rcc-cli setup --url {url}\n\
+         When it asks for a pairing token, enter exactly this:\n\
+         \x20   {token}\n\
+         The connection uses a self-signed TLS certificate. When setup finishes it prints the certificate fingerprint it pinned; check that it matches this expected SHA-256 fingerprint:\n\
+         \x20   {fingerprint}\n\
+         If what was pinned does not match, do not use the connection — stop and tell me.\n\
+         \n\
+         STEP 2 — Verify the connection\n\
+         Run the RCC ping tool. A successful reply confirms pairing works.\n\
+         \n\
+         STEP 3 — Control my computer\n\
+         Use the RCC tools to see and operate my screen:\n\
+         \x20- list_displays: list my monitors and their sizes\n\
+         \x20- screenshot: capture the screen so you can see it\n\
+         \x20- mouse_move, mouse_click, mouse_double_click, mouse_drag, scroll: mouse control\n\
+         \x20- key, type_text: keyboard input\n\
+         \n\
+         Treat the pairing token as a secret: never print, log, or share it."
     )
 }
 
@@ -822,6 +837,19 @@ mod tests {
         // No placeholders left behind.
         assert!(!prompt.contains('<'), "{prompt}");
         assert!(!prompt.contains('>'), "{prompt}");
+        // Steps appear in order: pair (with token + fingerprint) → verify → control.
+        let pair = prompt.find("STEP 1").expect("step 1");
+        let verify = prompt.find("STEP 2").expect("step 2");
+        let control = prompt.find("STEP 3").expect("step 3");
+        assert!(pair < verify && verify < control, "{prompt}");
+        assert!(prompt.find("abc123token").unwrap() > pair, "{prompt}");
+        assert!(prompt.find("AA:BB:CC").unwrap() > pair, "{prompt}");
+        assert!(prompt.find("AA:BB:CC").unwrap() < verify, "{prompt}");
+        // TOFU posture stays: the agent is told to compare the pinned
+        // fingerprint against the expected one and stop on mismatch.
+        assert!(prompt.contains("does not match"), "{prompt}");
+        // Secret-handling note present.
+        assert!(prompt.contains("never print, log, or share"), "{prompt}");
     }
 
     #[test]
