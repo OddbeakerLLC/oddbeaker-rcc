@@ -24,6 +24,96 @@ use crate::tray::{Tray, TrayAction, TrayState};
 mod autostart;
 mod tray;
 
+/// Default TCP port the in-process agent listens on (both Local and Remote).
+const DEFAULT_PORT: u16 = 9381;
+
+/// Control mode — what the in-process agent listens on. This replaces the old
+/// hardcoded loopback bind: the radio IS the configurable listen address.
+/// - Off: the agent is not listening at all (no incoming control).
+/// - Local: loopback only (127.0.0.1) — the historical default behavior.
+/// - Remote: all interfaces (0.0.0.0) so other machines can connect; the UI
+///   shows an explicit security warning while this is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlMode {
+    Off,
+    Local,
+    Remote,
+}
+
+impl ControlMode {
+    /// The listen address for this mode, or None for Off.
+    fn listen_addr(self, port: u16) -> Option<std::net::SocketAddr> {
+        match self {
+            ControlMode::Off => None,
+            ControlMode::Local => Some(format!("127.0.0.1:{port}").parse().expect("valid addr")),
+            ControlMode::Remote => Some(format!("0.0.0.0:{port}").parse().expect("valid addr")),
+        }
+    }
+
+    fn from_str(s: &str) -> Option<ControlMode> {
+        match s {
+            "off" => Some(ControlMode::Off),
+            "local" => Some(ControlMode::Local),
+            "remote" => Some(ControlMode::Remote),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            ControlMode::Off => "off",
+            ControlMode::Local => "local",
+            ControlMode::Remote => "remote",
+        }
+    }
+}
+
+/// Persisted GUI settings file (in the agent data dir). Only the control mode
+/// lives here today; the format is a tiny JSON object so it can grow.
+fn gui_config_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("gui.json")
+}
+
+/// Load the persisted control mode. Missing file, unparsable JSON, or an
+/// unknown value all fall back to Local — the historical default behavior.
+fn load_mode(data_dir: &std::path::Path) -> ControlMode {
+    let Ok(text) = std::fs::read_to_string(gui_config_path(data_dir)) else {
+        return ControlMode::Local;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return ControlMode::Local;
+    };
+    value
+        .get("control_mode")
+        .and_then(|v| v.as_str())
+        .and_then(ControlMode::from_str)
+        .unwrap_or(ControlMode::Local)
+}
+
+/// Persist the control mode (0600 like the rest of the data dir). Best-effort:
+/// a failed write only costs persistence across restarts, surfaced as a note.
+fn save_mode(data_dir: &std::path::Path, mode: ControlMode) -> Result<(), String> {
+    let json = format!("{{\"control_mode\": \"{}\"}}\n", mode.as_str());
+    rcc_transport::write_private(&gui_config_path(data_dir), json.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+/// The ready-to-paste prompt for the user's AI agent on the controlling
+/// machine: real address, real token, real cert fingerprint (TOFU pin).
+fn agent_prompt_text(url: &str, token: &str, fingerprint: &str) -> String {
+    format!(
+        "Please control my computer via RCC (remote computer control).\n\
+         Connect to: {url}\n\
+         Pairing token: {token}\n\
+         The TLS certificate is self-signed — on first connect, pin its \
+         SHA-256 fingerprint: {fingerprint}\n\
+         Easiest setup: run `rcc-cli setup --url {url}` on your machine and \
+         paste the pairing token when prompted. After that, use the RCC \
+         tools (ping, list_displays, screenshot, mouse/keyboard input) to \
+         control this computer."
+    )
+}
+
 fn main() -> eframe::Result<()> {
     // Windows: hold a named mutex for the process lifetime so the Inno Setup
     // installer (AppMutex=RCC-App-Mutex) can detect a running RCC and ask the
@@ -41,7 +131,6 @@ fn main() -> eframe::Result<()> {
 
     let data_dir =
         rcc_transport::default_agent_data_dir().expect("no platform data directory available");
-    let listen: std::net::SocketAddr = "127.0.0.1:9381".parse().expect("default listen addr");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -59,7 +148,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             apply_style(&cc.egui_ctx);
-            Ok(Box::new(RccApp::new(data_dir, listen)))
+            Ok(Box::new(RccApp::new(data_dir)))
         }),
     )
 }
@@ -90,7 +179,11 @@ fn apply_style(ctx: &egui::Context) {
 
 struct RccApp {
     data_dir: PathBuf,
-    listen: std::net::SocketAddr,
+    /// Selected control mode (the radio). Always the actually-applied state:
+    /// Off = no agent, Local/Remote = agent listening on that mode's address.
+    mode: ControlMode,
+    /// Last non-Off mode (in-memory) so the tray enable re-selects it.
+    last_listen: ControlMode,
     agent: Option<AgentHandle>,
     enabled: bool,
     reveal_token: bool,
@@ -108,7 +201,7 @@ struct RccApp {
 }
 
 impl RccApp {
-    fn new(data_dir: PathBuf, listen: std::net::SocketAddr) -> Self {
+    fn new(data_dir: PathBuf) -> Self {
         let tray = Tray::new();
         // Launch-at-login: read the OS state (the installer pre-sets it ON);
         // on platforms without support yet the toggle is hidden.
@@ -122,9 +215,15 @@ impl RccApp {
                 (true, false)
             }
         };
+        let mode = load_mode(&data_dir);
         let mut app = Self {
             data_dir,
-            listen,
+            mode,
+            last_listen: if mode == ControlMode::Off {
+                ControlMode::Local
+            } else {
+                mode
+            },
             agent: None,
             enabled: false,
             reveal_token: false,
@@ -137,9 +236,11 @@ impl RccApp {
             autostart_supported,
             launch_at_login,
         };
-        // Control starts ON: the point of the app is remote control, and the
-        // operator decision is autostart-after-install ON (same posture).
-        app.enable();
+        // Control starts in the persisted mode (first run: Local, i.e. the
+        // historical loopback default) — the radio choice survives restarts.
+        if mode != ControlMode::Off {
+            app.start_agent_for_mode();
+        }
         app
     }
 
@@ -155,9 +256,12 @@ impl RccApp {
         self.message_is_error = true;
     }
 
-    fn enable(&mut self) {
+    fn start_agent_for_mode(&mut self) {
+        let Some(addr) = self.mode.listen_addr(DEFAULT_PORT) else {
+            return;
+        };
         match start_agent(AgentConfig {
-            listen: self.listen,
+            listen: addr,
             data_dir: self.data_dir.clone(),
         }) {
             Ok(handle) => {
@@ -168,26 +272,61 @@ impl RccApp {
             }
             Err(e) => {
                 self.enabled = false;
-                self.fault(describe_start_failure(self.listen, &e));
+                self.fault(describe_start_failure(addr, &e));
+                // The radio always reflects the actually-applied state: a
+                // failed start means nothing is listening, so fall back to
+                // Off (persisted) — the user can reselect once the conflict
+                // (e.g. another RCC instance) is gone.
+                self.mode = ControlMode::Off;
+                if let Err(e) = save_mode(&self.data_dir, self.mode) {
+                    eprintln!("rcc-app: could not persist control mode: {e}");
+                }
             }
         }
     }
 
-    fn disable(&mut self) {
+    fn stop_agent(&mut self) {
         if let Some(mut agent) = self.agent.take() {
             agent.stop(); // closes active sessions immediately
         }
         self.enabled = false;
     }
 
-    fn toggle(&mut self, on: bool) {
-        if on == self.enabled {
+    /// Apply a control-mode change from the radio or the tray: stop any
+    /// running agent, persist the new mode, then start (or not) accordingly.
+    fn apply_mode(&mut self, new_mode: ControlMode) {
+        if new_mode == self.mode {
             return;
         }
+        self.stop_agent();
+        self.mode = new_mode;
+        if new_mode != ControlMode::Off {
+            self.last_listen = new_mode;
+        }
+        if let Err(e) = save_mode(&self.data_dir, new_mode) {
+            eprintln!("rcc-app: could not persist control mode: {e}");
+            self.note(format!("Could not save the control-mode choice: {e}"));
+        }
+        match new_mode {
+            ControlMode::Off => {
+                self.note("Control is off — this machine is not controllable.");
+            }
+            ControlMode::Local | ControlMode::Remote => self.start_agent_for_mode(),
+        }
+    }
+
+    /// Tray enable/disable: on = re-select the last listening mode,
+    /// off = Off. The radio in the window mirrors it.
+    fn toggle(&mut self, on: bool) {
         if on {
-            self.enable();
+            let target = if self.mode == ControlMode::Off {
+                self.last_listen
+            } else {
+                self.mode
+            };
+            self.apply_mode(target);
         } else {
-            self.disable();
+            self.apply_mode(ControlMode::Off);
         }
     }
 
@@ -205,10 +344,10 @@ impl RccApp {
     }
 
     fn regenerate(&mut self) {
-        self.disable();
+        self.stop_agent();
         match regenerate_token(&self.data_dir) {
             Ok(_) => {
-                self.enable();
+                self.start_agent_for_mode();
                 self.note(
                     "New pairing token generated — connected clients must re-pair.".to_string(),
                 );
@@ -292,7 +431,7 @@ impl eframe::App for RccApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayAction::Quit => {
-                    self.disable();
+                    self.stop_agent();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     // Cancel-close is armed while the tray exists; disarm for
                     // the real quit.
@@ -320,28 +459,72 @@ impl eframe::App for RccApp {
         ui.heading("RCC — Remote Computer Control");
         ui.add_space(8.0);
 
-        // Control toggle: a full-width status banner with state coloring
-        // (green = enabled, neutral = disabled) and white text for contrast.
+        // Control-mode banner: a state display (the radio below is the
+        // control) with state coloring (green = listening, neutral = off)
+        // and white text for contrast.
         let (label, fill) = if self.enabled {
-            ("⏻  Control: ENABLED", egui::Color32::from_rgb(25, 105, 55))
-        } else {
-            ("⏻  Control: DISABLED", egui::Color32::from_rgb(66, 70, 77))
-        };
-        let toggle = ui.add(
-            egui::Button::new(
-                egui::RichText::new(label)
-                    .heading()
-                    .color(egui::Color32::WHITE),
+            let mode = match self.mode {
+                ControlMode::Remote => "ENABLED — REMOTE",
+                _ => "ENABLED — LOCAL",
+            };
+            (
+                format!("⏻  Control: {mode}"),
+                egui::Color32::from_rgb(25, 105, 55),
             )
+        } else {
+            (
+                "⏻  Control: OFF".to_string(),
+                egui::Color32::from_rgb(66, 70, 77),
+            )
+        };
+        egui::Frame::new()
             .fill(fill)
-            .min_size(egui::vec2(ui.available_width(), 48.0)),
-        );
-        if toggle.clicked() {
-            self.toggle(!self.enabled);
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .corner_radius(6.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(label)
+                        .heading()
+                        .color(egui::Color32::WHITE),
+                );
+            });
+        ui.add_space(4.0);
+
+        // Control mode radio: Off / Local / Remote. This is the control (and
+        // the configurable listen address); the choice is persisted across
+        // restarts.
+        ui.label("Control mode:");
+        let mut selected = self.mode;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut selected, ControlMode::Off, "Off");
+            ui.radio_value(
+                &mut selected,
+                ControlMode::Local,
+                "Local (this computer only)",
+            );
+            ui.radio_value(
+                &mut selected,
+                ControlMode::Remote,
+                "Remote (other computers)",
+            );
+        });
+        if selected != self.mode {
+            self.apply_mode(selected);
         }
-        ui.label(
-            "When disabled, no new connections are accepted and active sessions are closed immediately.",
-        );
+        if self.mode == ControlMode::Remote {
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 138, 128),
+                "Security warning: Remote mode listens on ALL network interfaces \
+                 (0.0.0.0). Any computer on the network that obtains the pairing \
+                 token can control this machine. Only use Remote on a network you \
+                 trust, and regenerate the token if it may have leaked.",
+            );
+        } else if self.mode == ControlMode::Off {
+            ui.label(
+                "When off, no new connections are accepted and active sessions are closed immediately.",
+            );
+        }
         ui.add_space(8.0);
 
         // Launch-at-login (Windows: HKCU Run key; the installer pre-sets it ON).
@@ -394,31 +577,48 @@ impl eframe::App for RccApp {
         // configured here at all; it lives on the controlling machine
         // (`rcc-cli setup` / `--url` / saved profiles). This panel shows the
         // address to use and the exact command to run over there.
+        // Precomputed outside the closure (owned strings) so the copy button
+        // can record a note without borrowing conflicts.
+        let conn = self.agent.as_ref().map(|a| {
+            let url = a.url();
+            (
+                url.clone(),
+                setup_command(&url),
+                agent_prompt_text(&url, a.token(), a.fingerprint()),
+            )
+        });
         egui::CollapsingHeader::new("Connect from another computer")
             .default_open(true)
             .show(ui, |ui| {
-                let Some(agent) = &self.agent else {
+                let Some((url, setup, prompt)) = &conn else {
                     ui.label("Enable control to see this machine's address.");
                     return;
                 };
-                let url = agent.url();
                 ui.label("This machine is controlled at:");
-                ui.monospace(&url);
+                ui.monospace(url);
                 ui.add_space(4.0);
                 ui.label("On the computer that will do the controlling, run:");
-                ui.monospace(setup_command(&url));
+                ui.monospace(setup);
                 ui.label(
                     "…then paste the pairing token when prompted (Copy token below), or export \
                      the handoff bundle and run `rcc-cli setup --bundle <file>`.",
                 );
-                if self.listen.ip().is_loopback() {
+                ui.add_space(4.0);
+                // Ready-to-paste prompt for the user's AI agent: real
+                // address, real token, real cert fingerprint.
+                if ui.button("Copy prompt for your AI agent").clicked() {
+                    ctx.copy_text(prompt.clone());
+                    self.note(
+                        "Agent prompt copied to the clipboard — paste it into your AI agent's chat.",
+                    );
+                }
+                if self.mode == ControlMode::Local {
                     ui.add_space(4.0);
                     ui.colored_label(
                         egui::Color32::from_rgb(255, 205, 120),
                         "This address is loopback-only (127.0.0.1) — other computers cannot \
-                         reach it. For control over the network, run the headless agent with a \
-                         wider listen address (rcc-agent --listen 0.0.0.0:9381); the GUI app \
-                         listens on loopback only.",
+                         reach it. To allow control from another machine, switch the Control \
+                         mode above to Remote (listens on all interfaces).",
                     );
                 }
             });
@@ -481,7 +681,7 @@ impl eframe::App for RccApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Leaving the app stops control entirely (no headless leftovers).
-        self.disable();
+        self.stop_agent();
     }
 }
 
@@ -498,7 +698,7 @@ fn describe_start_failure(listen: std::net::SocketAddr, err: &str) -> String {
         return format!(
             "Another RCC agent is already running on this machine (port {} is in use), \
              so control stays off here. Quit the other RCC (tray icon → Quit), \
-             then press the toggle in this window to take over.",
+             then reselect the control mode in this window to take over.",
             listen.port()
         );
     }
@@ -563,6 +763,65 @@ mod tests {
             setup_command("wss://192.168.40.53:9381"),
             "rcc-cli setup --url wss://192.168.40.53:9381"
         );
+    }
+
+    #[test]
+    fn control_mode_listen_addresses() {
+        assert_eq!(ControlMode::Off.listen_addr(DEFAULT_PORT), None);
+        assert_eq!(
+            ControlMode::Local.listen_addr(DEFAULT_PORT),
+            "127.0.0.1:9381".parse().ok()
+        );
+        assert_eq!(
+            ControlMode::Remote.listen_addr(DEFAULT_PORT),
+            "0.0.0.0:9381".parse().ok()
+        );
+    }
+
+    #[test]
+    fn control_mode_roundtrip_and_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "rcc-app-mode-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        // Missing file → Local (the historical default).
+        assert_eq!(load_mode(&dir), ControlMode::Local);
+        // Roundtrip all three modes.
+        for mode in [ControlMode::Off, ControlMode::Local, ControlMode::Remote] {
+            save_mode(&dir, mode).expect("save");
+            assert_eq!(load_mode(&dir), mode);
+        }
+        // Garbage file → Local.
+        std::fs::write(gui_config_path(&dir), "not json at all").expect("write");
+        assert_eq!(load_mode(&dir), ControlMode::Local);
+        // Unknown value → Local.
+        std::fs::write(gui_config_path(&dir), "{\"control_mode\": \"sideways\"}").expect("write");
+        assert_eq!(load_mode(&dir), ControlMode::Local);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn agent_prompt_carries_the_real_address_token_and_fingerprint() {
+        let prompt = agent_prompt_text(
+            "wss://192.168.40.53:9381",
+            "abc123token",
+            "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:AA",
+        );
+        assert!(prompt.contains("wss://192.168.40.53:9381"), "{prompt}");
+        assert!(prompt.contains("abc123token"), "{prompt}");
+        assert!(prompt.contains("AA:BB:CC"), "{prompt}");
+        assert!(
+            prompt.contains("rcc-cli setup --url wss://192.168.40.53:9381"),
+            "{prompt}"
+        );
+        // No placeholders left behind.
+        assert!(!prompt.contains('<'), "{prompt}");
+        assert!(!prompt.contains('>'), "{prompt}");
     }
 
     #[test]
