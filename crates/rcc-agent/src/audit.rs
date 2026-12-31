@@ -27,6 +27,7 @@ pub fn is_audited(method: &str) -> bool {
 }
 
 /// Append-only JSONL audit log at a fixed path (typically `<data-dir>/audit.log`).
+#[derive(Clone)]
 pub struct AuditLog {
     path: PathBuf,
 }
@@ -38,6 +39,16 @@ impl AuditLog {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Control-plane events recorded by the GUI app's enable/disable toggle
+    /// (not RPCs): `control_enabled` / `control_disabled`.
+    pub const EVENT_CONTROL_ENABLED: &str = "control_enabled";
+    pub const EVENT_CONTROL_DISABLED: &str = "control_disabled";
+
+    /// Record a control-plane event (toggle transitions) with no params.
+    pub fn record_event(&self, event: &str) {
+        self.record(event, None, Outcome::Ok);
     }
 
     /// Append one entry. Audit-write failures are reported on stderr but never

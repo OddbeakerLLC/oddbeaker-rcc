@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -106,18 +106,95 @@ where
     F: Fn(Request) -> Fut + Send + Sync + 'static + Clone,
     Fut: Future<Output = Response> + Send + 'static,
 {
+    let guard = ServeGuard::new();
+    serve_with_hooks_until(listener, identity, token, handler, hooks, &guard).await
+}
+
+/// Cooperative shutdown for the serve loop. `shutdown()` makes a
+/// [`serve_with_hooks_until`] accept loop return **and aborts every active
+/// connection task** (disable closes active sessions immediately). Aborted
+/// connections die without running their `on_disconnect` hook — the caller
+/// owns session-state cleanup (see `rcc_agent::server`).
+pub struct ServeGuard {
+    /// Authoritative stop flag: a shutdown that fires before any serve loop
+    /// has subscribed to the wakeup channel must still be honored (a
+    /// `watch::Sender` with zero receivers drops the send).
+    flag: std::sync::atomic::AtomicBool,
+    stop: tokio::sync::watch::Sender<bool>,
+    conns: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl ServeGuard {
+    pub fn new() -> Arc<Self> {
+        let (stop, _) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
+            flag: std::sync::atomic::AtomicBool::new(false),
+            stop,
+            conns: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Signal the serve loop to stop and close all active sessions. Idempotent.
+    pub fn shutdown(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.stop.send(true);
+    }
+
+    /// Whether [`Self::shutdown`] has been called.
+    pub fn is_stopped(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn register(&self, handle: tokio::task::AbortHandle) {
+        let mut conns = self.conns.lock().unwrap();
+        conns.retain(|h| !h.is_finished());
+        conns.push(handle);
+    }
+
+    fn abort_all(&self) {
+        let conns = self.conns.lock().unwrap().drain(..).collect::<Vec<_>>();
+        for h in conns {
+            h.abort();
+        }
+    }
+}
+
+/// Like [`serve_with_hooks`], but returns when `guard.shutdown()` is called:
+/// the listener stops accepting and every active connection task is aborted.
+pub async fn serve_with_hooks_until<F, Fut>(
+    listener: TcpListener,
+    identity: &TlsIdentity,
+    token: &str,
+    handler: F,
+    hooks: Option<SessionHooks>,
+    guard: &ServeGuard,
+) -> Result<(), TransportError>
+where
+    F: Fn(Request) -> Fut + Send + Sync + 'static + Clone,
+    Fut: Future<Output = Response> + Send + 'static,
+{
     let acceptor = TlsAcceptor::from(Arc::new(identity.server_config()?));
     let token = token.to_string();
+    let mut shutdown = guard.stop.subscribe();
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(x) => x,
-            Err(_) => continue,
+        // A shutdown that raced ahead of this subscribe (fast stop after
+        // start) must still be honored: the flag is authoritative, the watch
+        // is only the wakeup.
+        if guard.is_stopped() {
+            break;
+        }
+        let (stream, peer) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(x) => x,
+                Err(_) => continue,
+            },
+            _ = shutdown.changed() => break,
         };
         let acceptor = acceptor.clone();
         let token = token.clone();
         let handler = handler.clone();
         let hooks = hooks.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if let Err(e) = handle_connection(acceptor, token, handler, hooks, stream).await {
                 if is_plaintext_probe(&e) {
                     // Plaintext client (http:// probe, port scanner) on the
@@ -131,7 +208,12 @@ where
                 }
             }
         });
+        guard.register(handle.abort_handle());
     }
+    // Disable closes active sessions: abort every live connection task. The
+    // sockets drop with the tasks, so clients see the connection close.
+    guard.abort_all();
+    Ok(())
 }
 
 /// True when a connection error is the signature of a plaintext client

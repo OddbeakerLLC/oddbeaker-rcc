@@ -5,15 +5,18 @@
 //! backend (Linux/X11 via x11rb, Windows via SendInput/GDI, macOS via
 //! CoreGraphics). M3 hardening: every input/screenshot call is appended to a
 //! local audit log and a visible consent banner is shown while a remote
-//! session is active. See `rcc_agent::rpc`, `rcc_agent::backend`,
-//! `rcc_agent::audit`, `rcc_agent::consent` and docs/SECURITY.md.
+//! session is active. The serve loop lives in the library
+//! (`rcc_agent::server`) so the GUI app can host the same agent in-process;
+//! this binary is the headless/CLI shell. See `rcc_agent::rpc`,
+//! `rcc_agent::backend`, `rcc_agent::audit`, `rcc_agent::consent` and
+//! docs/SECURITY.md.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use rcc_transport::server::{serve_with_hooks, SessionHooks, TlsIdentity};
+use rcc_agent::server::{local_hostname, AgentConfig};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -77,107 +80,37 @@ fn main() {
         return;
     }
 
-    let identity = TlsIdentity::load_or_generate(&dir).expect("load/generate TLS identity");
-    let listen: SocketAddr = args
+    let listen: std::net::SocketAddr = args
         .listen
         .unwrap_or_else(|| "127.0.0.1:9381".to_string())
         .parse()
         .expect("parse --listen addr:port");
-
-    // M3: local audit log for every input action and screenshot request.
-    let audit = rcc_agent::audit::AuditLog::new(dir.join("audit.log"));
-    let dispatcher = Arc::new(rcc_agent::rpc::Dispatcher::new(Some(audit)));
 
     // macOS: warn at startup when the TCC permissions the backend needs are
     // missing (input calls return PERMISSION_DENIED until they are granted).
     #[cfg(target_os = "macos")]
     rcc_agent::backend::check_tcc_permissions();
 
-    // M3: consent indicator driven by authenticated-session count. On macOS
-    // the indicator is an NSStatusItem driven on the main thread (AppKit is
-    // main-thread-only); the server moves to a background thread below.
-    let tracker = rcc_agent::consent::SessionTracker::new();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    #[cfg(not(target_os = "macos"))]
-    {
-        let indicator = rcc_agent::consent::platform_indicator();
-        match &indicator {
-            Some(_) => eprintln!("rcc-agent: consent indicator active"),
-            None => eprintln!(
-                "rcc-agent: WARNING: no consent indicator available on this platform/display; \
-                 remote sessions will not be visibly indicated"
-            ),
-        }
-        if let Some(indicator) = indicator {
-            let tracker_for_loop = Arc::clone(&tracker);
-            let stop_for_loop = Arc::clone(&stop);
-            std::thread::Builder::new()
-                .name("rcc-consent".to_string())
-                .spawn(move || {
-                    rcc_agent::consent::run_indicator_loop(
-                        tracker_for_loop,
-                        indicator,
-                        stop_for_loop,
-                    );
-                })
-                .expect("spawn consent indicator thread");
-        }
-    }
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let tracker_for_hooks = Arc::clone(&tracker);
-    let server = async move {
-        let listener = tokio::net::TcpListener::bind(listen)
-            .await
-            .expect("bind listen address");
-        eprintln!(
-            "rcc-agent {} listening on wss://{listen}/ (protocol {}); token at {}; audit log at {}; TLS cert fingerprint {}",
-            env!("CARGO_PKG_VERSION"),
-            rcc_core::PROTOCOL_VERSION,
-            dir.join("token").display(),
-            dir.join("audit.log").display(),
-            identity.fingerprint()
-        );
-        let hooks = SessionHooks {
-            on_connect: {
-                let tracker = Arc::clone(&tracker_for_hooks);
-                Arc::new(move || tracker.session_started())
-            },
-            on_disconnect: {
-                let tracker = Arc::clone(&tracker_for_hooks);
-                Arc::new(move || tracker.session_ended())
-            },
-        };
-        serve_with_hooks(
-            listener,
-            &identity,
-            &token,
-            move |req| {
-                let dispatcher = Arc::clone(&dispatcher);
-                async move { dispatcher.dispatch(req).await }
-            },
-            Some(hooks),
-        )
-        .await
-        .expect("server loop");
-    };
+    let mut handle = rcc_agent::server::start_agent(AgentConfig {
+        listen,
+        data_dir: dir,
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
 
     #[cfg(target_os = "macos")]
     {
-        // AppKit (menu-bar consent indicator) must run on the main thread, so
-        // the server moves to a background thread on macOS.
-        let server_thread = std::thread::Builder::new()
-            .name("rcc-server".to_string())
-            .spawn(move || runtime.block_on(server))
-            .expect("spawn server thread");
-        rcc_agent::consent::macos_indicator::run_main_loop(Arc::clone(&tracker), Arc::clone(&stop));
-        let _ = server_thread.join();
+        // AppKit (menu-bar consent indicator) must run on the main thread; the
+        // server is already on its own background thread (see `server`).
+        rcc_agent::consent::macos_indicator::run_main_loop(
+            handle.tracker(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
     }
     #[cfg(not(target_os = "macos"))]
-    runtime.block_on(server);
+    handle.wait();
 }
 
 /// Token handoff: print (and optionally write) everything a consumer needs to
@@ -189,7 +122,8 @@ fn run_handoff(
     out: Option<PathBuf>,
     advertise: Option<&str>,
 ) -> Result<(), String> {
-    let identity = TlsIdentity::load_or_generate(dir).map_err(|e| e.to_string())?;
+    let identity =
+        rcc_transport::server::TlsIdentity::load_or_generate(dir).map_err(|e| e.to_string())?;
     let listen = advertise
         .map(str::to_string)
         .unwrap_or_else(|| "127.0.0.1:9381".to_string());
@@ -231,20 +165,4 @@ fn run_handoff(
     }
     println!("  then verify:  rcc-cli --url {url} ping");
     Ok(())
-}
-
-/// Best-effort local hostname for advertised URLs (wildcard binds only).
-fn local_hostname() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".to_string())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .map(|s| s.trim().to_string())
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "localhost".to_string())
-    }
 }

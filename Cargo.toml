@@ -5,6 +5,7 @@ members = [
     "crates/rcc-transport",
     "crates/rcc-agent",
     "crates/rcc-cli",
+    "crates/rcc-app",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ authors = ["Oddbeaker LLC"]
 [workspace.dependencies]
 rcc-core = { path = "crates/rcc-core" }
 rcc-transport = { path = "crates/rcc-transport" }
+rcc-agent = { path = "crates/rcc-agent" }
 
 [profile.release]
 lto = "thin"

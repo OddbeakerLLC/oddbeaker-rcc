@@ -54,6 +54,20 @@ impl SessionTracker {
         self.active.load(Ordering::SeqCst) > 0
     }
 
+    /// Number of currently active authenticated sessions.
+    pub fn count(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Force the count to zero. Used when the server is stopped and its
+    /// connection tasks are aborted: aborted tasks never run their
+    /// `on_disconnect` hook, so the count must be cleared explicitly (the
+    /// generation bump makes indicator loops re-assert the inactive state).
+    pub fn reset(&self) {
+        self.active.store(0, Ordering::SeqCst);
+        self.bump();
+    }
+
     /// Wait until the session state changes or `timeout` elapses; returns
     /// `(generation, is_active)` for the current state either way. The timeout
     /// makes the indicator loop re-assert its state periodically (self-healing
