@@ -12,14 +12,20 @@ v1 scope is exactly three capabilities, no more:
 
 - `crates/rcc-core` — protocol types, transport-agnostic shared logic (no platform code).
 - `crates/rcc-transport` — shared TLS WebSocket transport: agent listener (self-signed cert, token auth in the upgrade handshake) and client (TOFU cert pinning, request/response calls).
-- `crates/rcc-agent` — daemon that runs on the **controlled** machine; owns screen capture and input injection behind one platform-backend trait (Windows SendInput / macOS CGEvent / Linux X11 XTest).
-- `crates/rcc-cli` — thin client CLI speaking the JSON-RPC protocol; usable by any agent or script.
+- `crates/rcc-cli` — thin client CLI speaking the JSON-RPC protocol; usable by any agent or script. Includes the `setup` wizard (discover/pair/verify/save a named profile) so a user goes from zero to a paired session without hand-editing config.
+- `crates/rcc-agent` — daemon that runs on the **controlled** machine; owns screen capture and input injection behind one platform-backend trait (Windows SendInput / macOS CGEvent / Linux X11 XTest). `rcc-agent handoff` prints (or writes as a JSON bundle) everything a consumer needs to pair: token, URL, cert fingerprint.
 - `protocol/PROTOCOL.md` — the client ↔ agent wire protocol (JSON-RPC 2.0). Agent-agnostic: BizAgent via MCP is one client, but any agent (Hermes, OpenClaw, plain scripts) is first-class.
 - `docs/SECURITY.md` — security model: pairing token, TLS, consent indicator, audit log.
 
 ## Transport
 
 Primary path is **remote over the network from day one**: WebSocket over TLS with token authentication. Localhost UDS/stdio remain as conveniences for same-machine use but are not the primary path.
+
+## Setup & pairing (zero to paired via UI, not config files)
+
+1. **On the target machine** — run `rcc-agent` (bind `0.0.0.0:9381` for remote access), then `rcc-agent handoff [--out bundle.json] [--advertise host:port]` to print or write the pairing token, URL, and TLS cert fingerprint as a handoff bundle.
+2. **On the controller** — run `rcc-cli setup`: discover agents on the LAN (`--discover --cidr a.b.c.d/24` probes TCP 9381 + TLS + the protocol's unauthenticated-upgrade 401), paste the token (or point at a token/bundle file), watch the TOFU pin + `ping` + `list_displays` verification, and a named profile is saved to `~/.config/rcc/config.json` (token in its own `0600` file under `profiles/`).
+3. **Use it** — `rcc-cli --profile <name> ping`, or just `rcc-cli ping` when the profile is the default. No `--url`/`--token-file` flags needed anymore.
 
 ## Platforms
 

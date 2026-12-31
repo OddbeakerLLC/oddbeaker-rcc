@@ -159,6 +159,44 @@ pub fn default_agent_data_dir() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("rcc").join("agent"))
 }
 
+/// Default client profile config path: `~/.config/rcc/config.json`.
+pub fn default_client_config_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("rcc").join("config.json"))
+}
+
+/// Handoff bundle: everything a consumer needs to pair with an agent, produced
+/// by `rcc-agent handoff` and consumed by `rcc-cli setup --bundle`. The token
+/// is an ephemeral pairing secret; bundles are written 0600 and are meant to be
+/// handed over out-of-band, not stored long-term.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffBundle {
+    pub protocol: String,
+    pub url: String,
+    pub token: String,
+    pub cert_fingerprint: String,
+}
+
+impl HandoffBundle {
+    pub fn new(url: String, token: String, cert_fingerprint: String) -> Self {
+        Self {
+            protocol: rcc_core::PROTOCOL_VERSION.to_string(),
+            url,
+            token,
+            cert_fingerprint,
+        }
+    }
+
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).expect("serialize handoff bundle")
+    }
+
+    /// Parse a bundle from raw text (a file the user pasted the path of).
+    pub fn parse(text: &str) -> Result<Self, TransportError> {
+        serde_json::from_str(text.trim())
+            .map_err(|e| TransportError::Config(format!("not a valid handoff bundle: {e}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +238,27 @@ mod tests {
         let reloaded = PinStore::load(&path);
         assert_eq!(reloaded.get("h:1"), Some("deadbeef"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_bundle_roundtrip() {
+        let bundle = HandoffBundle::new(
+            "wss://192.168.40.121:9381".into(),
+            "tok".into(),
+            "fp".into(),
+        );
+        assert_eq!(bundle.protocol, rcc_core::PROTOCOL_VERSION);
+        let text = bundle.to_json_pretty();
+        let parsed = HandoffBundle::parse(&text).unwrap();
+        assert_eq!(parsed.url, bundle.url);
+        assert_eq!(parsed.token, bundle.token);
+        assert_eq!(parsed.cert_fingerprint, bundle.cert_fingerprint);
+        assert_eq!(parsed.protocol, rcc_core::PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn handoff_bundle_parse_rejects_garbage() {
+        assert!(HandoffBundle::parse("hello").is_err());
+        assert!(HandoffBundle::parse("{\"url\":\"x\"}").is_err());
     }
 }

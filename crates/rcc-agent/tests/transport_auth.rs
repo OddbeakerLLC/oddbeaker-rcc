@@ -278,3 +278,44 @@ async fn session_hooks_fire_on_connect_and_disconnect() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(disconnects.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn probe_identifies_agent_and_reports_fingerprint() {
+    let (port, _token, dir) = spawn_agent().await;
+    let identity = rcc_transport::server::TlsIdentity::load_or_generate(&dir.path).unwrap();
+    let probe = client::probe_agent(&format!("wss://127.0.0.1:{port}"), Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        probe,
+        client::Probe::Agent {
+            fingerprint: identity.fingerprint()
+        }
+    );
+}
+
+#[tokio::test]
+async fn probe_classifies_non_agents_as_not_agent() {
+    // A plain TCP listener that never speaks TLS.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            drop(sock);
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let probe = client::probe_agent(&format!("wss://127.0.0.1:{port}"), Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(probe, client::Probe::NotAgent);
+
+    // A closed port (nothing listening).
+    let probe = client::probe_agent("wss://127.0.0.1:1", Duration::from_millis(400))
+        .await
+        .unwrap();
+    assert_eq!(probe, client::Probe::NotAgent);
+}

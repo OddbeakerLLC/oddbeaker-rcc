@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use rcc_transport::server::{serve_with_hooks, SessionHooks, TlsIdentity};
 
 #[derive(Parser, Debug)]
@@ -31,6 +31,24 @@ struct Args {
     /// Print the pairing token to stdout (for copying to a client) and exit.
     #[arg(long)]
     print_token: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Token handoff UI: print (or write) everything a consumer needs to pair
+    /// with this agent — pairing token, URL, TLS cert fingerprint — plus
+    /// ready-to-paste client snippets. Reads the same data dir as the daemon.
+    Handoff {
+        /// Also write a JSON handoff bundle here (0600) for out-of-band copy.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Host:port clients should use to reach this agent (defaults to the
+        /// --listen bind address; replace the host when reaching remotely).
+        #[arg(long)]
+        advertise: Option<String>,
+    },
 }
 
 fn data_dir(args: &Args) -> PathBuf {
@@ -49,6 +67,13 @@ fn main() {
         rcc_transport::load_or_generate_token(&dir.join("token")).expect("load/generate token");
     if args.print_token {
         println!("{token}");
+        return;
+    }
+    if let Some(Command::Handoff { out, advertise }) = &args.command {
+        if let Err(e) = run_handoff(&dir, &token, out.clone(), advertise.as_deref()) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -124,4 +149,73 @@ fn main() {
         .await
         .expect("server loop");
     });
+}
+
+/// Token handoff: print (and optionally write) everything a consumer needs to
+/// pair with this agent. Reads the token + TLS identity from the same data dir
+/// the daemon uses, so the values are the live ones — never regenerated here.
+fn run_handoff(
+    dir: &std::path::Path,
+    token: &str,
+    out: Option<PathBuf>,
+    advertise: Option<&str>,
+) -> Result<(), String> {
+    let identity = TlsIdentity::load_or_generate(dir).map_err(|e| e.to_string())?;
+    let listen = advertise
+        .map(str::to_string)
+        .unwrap_or_else(|| "127.0.0.1:9381".to_string());
+    // A wildcard bind says nothing about how clients reach us; substitute the
+    // machine's hostname so the printed URL is usable as-is in the common case.
+    let host = match listen.split_once(':') {
+        Some(("0.0.0.0", port)) | Some(("::", port)) | Some(("", port)) => {
+            format!("{}:{port}", local_hostname())
+        }
+        _ => listen.clone(),
+    };
+    let url = format!("wss://{host}");
+    let bundle =
+        rcc_transport::HandoffBundle::new(url.clone(), token.to_string(), identity.fingerprint());
+
+    let wrote_bundle = out.is_some();
+    if let Some(path) = out {
+        rcc_transport::write_private(&path, bundle.to_json_pretty().as_bytes())
+            .map_err(|e| format!("write bundle {}: {e}", path.display()))?;
+        println!("handoff bundle written to {} (0600)", path.display());
+        println!();
+    }
+
+    println!(
+        "RCC pairing handoff (protocol {})",
+        rcc_core::PROTOCOL_VERSION
+    );
+    println!("  url:              {url}");
+    println!("  pairing token:    {token}");
+    println!("  cert fingerprint: {}", identity.fingerprint());
+    println!("  token file:       {}", dir.join("token").display());
+    println!();
+    println!("Hand this to the consuming client (AI agent framework, rcc-cli, scripts):");
+    println!("  rcc-cli setup --url {url}      # paste the token when asked");
+    if wrote_bundle {
+        println!("  rcc-cli setup --bundle <this bundle file>   # imports url + token");
+    } else {
+        println!("  rcc-agent handoff --out bundle.json         # write a bundle to copy instead");
+    }
+    println!("  then verify:  rcc-cli --url {url} ping");
+    Ok(())
+}
+
+/// Best-effort local hostname for advertised URLs (wildcard binds only).
+fn local_hostname() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "localhost".to_string())
+    }
 }

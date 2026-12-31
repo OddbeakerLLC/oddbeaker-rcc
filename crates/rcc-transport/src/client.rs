@@ -108,6 +108,120 @@ pub struct Connection {
     next_id: i64,
 }
 
+/// Result of probing one `wss://host:port` endpoint during setup discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// An rcc-agent answered: it rejected the unauthenticated upgrade with the
+    /// protocol's 401, and we record the certificate fingerprint it presented.
+    Agent { fingerprint: String },
+    /// Reachable but not an rcc-agent (or unreachable/TLS failure/timeout).
+    NotAgent,
+}
+
+/// Verifier used only by `probe_agent`: accepts any certificate (discovery
+/// happens before TOFU pinning exists) and records the end-entity fingerprint.
+#[derive(Debug)]
+struct ProbeVerifier {
+    learned: Arc<Mutex<Option<String>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for ProbeVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        *self.learned.lock().unwrap() = Some(cert_fingerprint(end_entity.as_ref()));
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Probe one endpoint for a live rcc-agent: complete a TLS handshake (any
+/// certificate accepted; fingerprint recorded), then attempt a WebSocket
+/// upgrade **without** a token. An rcc-agent answers HTTP 401 before any RPC
+/// (the auth check lives in the upgrade callback), which no other TLS service
+/// will produce for this exact request — that 401 is the identification.
+pub async fn probe_agent(url: &str, timeout: std::time::Duration) -> Result<Probe, TransportError> {
+    let learned = Arc::new(Mutex::new(None));
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = ProbeVerifier {
+        learned: Arc::clone(&learned),
+        provider: Arc::clone(&provider),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .expect("supported TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    let connector = Connector::Rustls(Arc::new(config));
+
+    let request = url
+        .into_client_request()
+        .map_err(|e| TransportError::Config(format!("bad probe url: {e}")))?;
+
+    let outcome = tokio::time::timeout(
+        timeout,
+        connect_async_tls_with_config(request, None, false, Some(connector)),
+    )
+    .await;
+    match outcome {
+        Ok(Ok((_ws, _resp))) => {
+            // Authenticated upgrade succeeded — it IS an agent (probe carries
+            // no token, so this should not happen; treat as agent anyway).
+            let fp = learned.lock().unwrap().clone().unwrap_or_default();
+            Ok(Probe::Agent { fingerprint: fp })
+        }
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
+            if resp.status().as_u16() == 401 =>
+        {
+            let fp = learned.lock().unwrap().clone().unwrap_or_default();
+            Ok(Probe::Agent { fingerprint: fp })
+        }
+        // Refused, timeout, TLS failure, non-401 HTTP, plain-HTTP-on-TLS-port…
+        _ => Ok(Probe::NotAgent),
+    }
+}
+
 /// Outcome of a connect: the live connection plus pin information.
 pub struct ConnectOutcome {
     pub connection: Connection,

@@ -16,6 +16,7 @@ RCC grants remote screen capture and full input injection. That is inherently du
 4. **Audit log.** Every input action and every screenshot request is appended to a local log on the target machine (timestamp, method, coarse parameters). The log stays on the target machine; it is not uploaded anywhere. **Implemented (M3):** JSONL at `<data-dir>/audit.log` (0600), one line per audited call with UTC timestamp, method, coarse params, and outcome (`ok` + `error` code). `type_text` content is deliberately never logged — only its length (`text_len`) — because typed text can contain passwords. Audit-write failures are reported on the agent console but never fail the RPC.
 5. **Least privilege by default.** The agent enables only what v1 needs: capture + injection. No file access, no shell, no persistence beyond the daemon itself.
 6. **No secrets in the repo.** Tokens, keys, and certs live only in local config files with restrictive permissions; nothing secret is ever committed.
+7. **Setup/handoff secret handling.** The pairing UX keeps tokens out of the config JSON: `rcc-cli setup` writes the token to its own `0600` file under `~/.config/rcc/profiles/<name>.token` and the profile stores only the path. `rcc-agent handoff --out` writes the bundle (token + URL + cert fingerprint) `0600`; bundles are ephemeral handoff artifacts meant to be copied out-of-band and deleted, not stored long-term. The discovery probe never presents a token — it identifies agents by the protocol's unauthenticated-upgrade 401, so scanning leaks nothing.
 
 ## Platform permission notes
 

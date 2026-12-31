@@ -15,18 +15,26 @@ use rcc_core::{
 };
 use rcc_transport::{client, PinStore};
 
+mod setup;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "rcc-cli",
     about = "RCC client: drive an rcc-agent over TLS+token auth"
 )]
 struct Args {
-    /// Agent URL, e.g. wss://host:9381
-    #[arg(long, default_value = "wss://127.0.0.1:9381")]
-    url: String,
-    /// File containing the pairing token (single line).
+    /// Agent URL, e.g. wss://host:9381. Defaults to the saved profile
+    /// (setup) or wss://127.0.0.1:9381.
+    #[arg(long)]
+    url: Option<String>,
+    /// File containing the pairing token (single line). Falls back to
+    /// RCC_TOKEN_FILE when neither a flag nor a saved profile provides one.
     #[arg(long)]
     token_file: Option<PathBuf>,
+    /// Named connection profile saved by `rcc-cli setup` (default: the
+    /// config's default profile, if any).
+    #[arg(long)]
+    profile: Option<String>,
     /// Pin-store path (default: ~/.config/rcc/known_hosts.json). First connect
     /// learns (TOFU-pins) the agent's self-signed cert fingerprint.
     #[arg(long)]
@@ -37,6 +45,38 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Interactive setup wizard: discover/add an agent, pair, verify, and save
+    /// a named profile so later runs need no --url/--token-file.
+    Setup {
+        /// Agent address (host[:port] or wss://host:port). Skips the prompt.
+        #[arg(long)]
+        url: Option<String>,
+        /// File containing the pairing token. Skips the token prompt.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Handoff bundle written by `rcc-agent handoff --out` (JSON with
+        /// url + token + cert fingerprint).
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Profile name to save (default prompt: "default").
+        #[arg(long)]
+        name: Option<String>,
+        /// Scan a subnet for rcc-agents before prompting.
+        #[arg(long)]
+        discover: bool,
+        /// Subnet to scan with --discover, e.g. 192.168.40.0/24.
+        #[arg(long)]
+        cidr: Option<String>,
+        /// Port used for discovery and for bare-host targets (default 9381).
+        #[arg(long, default_value_t = 9381)]
+        port: u16,
+        /// Per-host probe timeout in milliseconds.
+        #[arg(long, default_value_t = 750)]
+        timeout_ms: u64,
+        /// Non-interactive: require --url, --token-file/--bundle and --name.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Liveness/compatibility check.
     Ping,
     /// List displays with id, bounds, scale factor.
@@ -246,16 +286,53 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let args = Args::parse();
-    let token = read_token(args.token_file.as_ref())?;
     let pin_path = args
         .pin_store
         .clone()
         .or_else(rcc_transport::default_pin_store_path)
         .ok_or_else(|| "no config dir for pin store; pass --pin-store".to_string())?;
-    let host_key = host_key_of(&args.url)?;
+
+    // The setup wizard runs its own connect/verify/save flow.
+    if let Command::Setup {
+        url,
+        token_file,
+        bundle,
+        name,
+        discover,
+        cidr,
+        port,
+        timeout_ms,
+        yes,
+    } = &args.command
+    {
+        let sargs = setup::SetupArgs {
+            url: url.clone(),
+            token_file: token_file.clone(),
+            bundle: bundle.clone(),
+            name: name.clone(),
+            discover: *discover,
+            cidr: cidr.clone(),
+            port: *port,
+            timeout_ms: *timeout_ms,
+            yes: *yes,
+        };
+        return setup::run_setup(&sargs, &pin_path).await;
+    }
+
+    // Flags > saved profile (named or default) > built-in loopback default.
+    let config_path = rcc_transport::default_client_config_path()
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/rcc/config.json"));
+    let resolved = setup::resolve_connection(
+        args.url.clone(),
+        args.token_file.clone(),
+        args.profile.clone(),
+        &config_path,
+    )?;
+    let token = read_token(resolved.token_file.as_ref())?;
+    let host_key = host_key_of(&resolved.url)?;
     let store = PinStore::load(&pin_path);
 
-    let outcome = client::connect(&args.url, &token, &host_key, &store, &pin_path)
+    let outcome = client::connect(&resolved.url, &token, &host_key, &store, &pin_path)
         .await
         .map_err(|e| e.to_string())?;
     if let Some(fp) = &outcome.newly_pinned {
@@ -267,6 +344,8 @@ async fn run() -> Result<(), String> {
     let mut conn = outcome.connection;
 
     let response = match &args.command {
+        // Handled (and returned) before the connect path above.
+        Command::Setup { .. } => return Err("internal: setup reached the RPC dispatch path".into()),
         Command::Ping => conn.call(methods::PING, None).await,
         Command::ListDisplays => conn.call(methods::LIST_DISPLAYS, None).await,
         Command::Screenshot {
