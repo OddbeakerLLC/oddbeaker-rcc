@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=RCC
+Comment=Remote Computer Control — allow an AI agent to control this computer
+Exec=/usr/bin/rcc-app
+Icon=rcc
+Terminal=false
+Categories=Utility;System;
+Keywords=remote;control;agent;rcc;

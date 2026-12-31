@@ -2548,6 +2548,7 @@ dependencies = [
 name = "rcc-app"
 version = "0.1.2"
 dependencies = [
+ "dirs",
  "eframe",
  "rcc-agent",
  "rcc-core",

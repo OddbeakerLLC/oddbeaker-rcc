@@ -51,10 +51,26 @@ jobs:
         # into target/ instead of the repo root, so upload-artifact found no
         # files and the Linux leg failed — the v0.1.1 release failure.)
         run: zip -j rcc-${{ matrix.target }}.zip target/${{ matrix.target }}/release/rcc-agent target/${{ matrix.target }}/release/rcc-cli
+      - name: build deb (linux)
+        if: runner.os == 'Linux'
+        run: BIN_DIR=target/${{ matrix.target }}/release bash scripts/build-deb.sh .
+      - name: build AppImage (linux)
+        if: runner.os == 'Linux'
+        run: BIN_DIR=target/${{ matrix.target }}/release bash scripts/build-appimage.sh .
       - uses: actions/upload-artifact@v4
         with:
           name: rcc-${{ matrix.target }}
           path: rcc-${{ matrix.target }}.zip
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: rcc-linux-deb
+          path: rcc_*.deb
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: rcc-linux-appimage
+          path: RCC-*-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
@@ -81,12 +97,16 @@ jobs:
           files: |
             rcc-*.zip
             RCC-*-x64-setup.exe
+            rcc_*.deb
+            RCC-*-x86_64.AppImage
           body: |
             RCC release binaries.
 
             - `RCC-<version>-x64-setup.exe` — Windows per-user installer (recommended): installs to `%LOCALAPPDATA%\RCC`, start-menu shortcut, launch-at-login ON by default. **Unsigned build**: SmartScreen will warn — choose "More info" → "Run anyway".
             - `rcc-x86_64-pc-windows-msvc.zip` — Windows x86_64 portable zip: `rcc-app.exe` (GUI) + `rcc-agent.exe` + `rcc-cli.exe`
-            - `rcc-x86_64-unknown-linux-gnu.zip` — Linux x86_64: `rcc-agent` + `rcc-cli`
+            - `rcc_<version>_amd64.deb` — Debian/Ubuntu package: `rcc-app` + `rcc-agent` + `rcc-cli`, menu entry, launch-at-login ON by default (system-wide XDG autostart; the app's "Launch at login" toggle overrides it per user)
+            - `RCC-<version>-x86_64.AppImage` — Linux x86_64 AppImage (run needs FUSE, or `--appimage-extract-and-run`): same three binaries
+            - `rcc-x86_64-unknown-linux-gnu.zip` — Linux x86_64 portable zip: `rcc-agent` + `rcc-cli`
 
             Run `rcc-app` (GUI) or `rcc-agent --print-token` to get the pairing token, then
             `rcc-cli --url wss://<host>:9381 --token-file token.txt ping`.
