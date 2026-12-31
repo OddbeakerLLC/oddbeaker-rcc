@@ -20,7 +20,20 @@ jobs:
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set +e
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee clippy.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            # Surface the failure tail as step annotations (readable via the
+            # checks API without auth; clippy's own problem matcher misses
+            # non-file:line failures like dependency build errors and ICEs).
+            tail -n 8 clippy.log | cut -c1-400 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$code"
+          fi
       - name: build
         run: cargo build --workspace
       - name: test
