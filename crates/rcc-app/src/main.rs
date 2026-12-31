@@ -138,20 +138,23 @@ fn prompt_target_url(url: &str, lan_ip: Option<&str>) -> String {
 }
 
 /// The ready-to-paste prompt for the user's AI agent on the controlling
-/// machine: real address, real token, real cert fingerprint (TOFU pin).
-/// Ordered so the agent knows what to do first (install rcc-cli if missing,
-/// pair), then how to verify, then how to drive the machine.
+/// machine: real address (LAN IP), real token, real cert fingerprint, and the
+/// compact wire-protocol spec — the zero-install path (docs/ZERO-INSTALL.md).
+/// The agent installs nothing: it writes its own tiny client from the spec
+/// (or fetches the reference script), checks the certificate fingerprint with
+/// stop-on-mismatch, then drives the machine. `rcc-cli` is mentioned only as
+/// an optional convenience.
 fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str, fingerprint: &str) -> String {
     let target = prompt_target_url(url, lan_ip);
     let mut lines: Vec<String> = vec![
-        "I want you to control my computer using RCC (remote computer control). Follow the steps below in order.".to_string(),
+        "I want you to control my computer using RCC (remote computer control). You need to install nothing: the connection details and protocol below are everything required to write a tiny client in a language you already have (Python 3, Node.js, …). Follow the steps in order.".to_string(),
         String::new(),
-        "STEP 1 — Pair with my computer (one-time setup)".to_string(),
-        "rcc-cli is a small command-line tool; if you do not have it yet, install it first:".to_string(),
-        "- Download a release for your platform from https://github.com/OddbeakerLLC/oddbeaker-rcc/releases (Windows: rcc-x86_64-pc-windows-msvc.zip contains rcc-cli.exe; Linux: rcc-x86_64-unknown-linux-gnu.zip or the .deb package).".to_string(),
-        "- Or build from source: git clone https://github.com/OddbeakerLLC/oddbeaker-rcc && cd oddbeaker-rcc && cargo build --release -p rcc-cli (the binary lands at target/release/rcc-cli).".to_string(),
-        "On your machine, run:".to_string(),
-        format!("    rcc-cli setup --url {target}"),
+        "CONNECTION DETAILS".to_string(),
+        format!("- Endpoint: {target}"),
+        "- Pairing token (SECRET — never print, log, or share it; keep it in a temporary file readable only by you, or in memory, and delete it when the session ends):".to_string(),
+        format!("    {token}"),
+        "- Expected TLS certificate SHA-256 fingerprint:".to_string(),
+        format!("    {fingerprint}"),
     ];
     if target.contains("<target-ip>") {
         lines.push(
@@ -172,23 +175,33 @@ fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str, fingerprint: 
         }
     }
     lines.extend([
-        "When it asks for a pairing token, enter exactly this:".to_string(),
-        format!("    {token}"),
-        "The connection uses a self-signed TLS certificate. When setup finishes it prints the certificate fingerprint it pinned; check that it matches this expected SHA-256 fingerprint:".to_string(),
-        format!("    {fingerprint}"),
-        "If what was pinned does not match, do not use the connection — stop and tell me.".to_string(),
         String::new(),
-        "STEP 2 — Verify the connection".to_string(),
-        "Run the RCC ping tool. A successful reply confirms pairing works.".to_string(),
+        "STEP 1 — Connect and check the certificate".to_string(),
+        "My computer's agent uses a self-signed TLS certificate. Connect over TLS with certificate-authority verification disabled, compute the SHA-256 hash of the peer certificate (DER form), and compare it to the expected fingerprint above. If it does not match, STOP: do not send the token, and tell me — the endpoint is not my machine.".to_string(),
         String::new(),
-        "STEP 3 — Control my computer".to_string(),
-        "Use the RCC tools to see and operate my screen:".to_string(),
-        "- list_displays: list my monitors and their sizes".to_string(),
-        "- screenshot: capture the screen so you can see it".to_string(),
-        "- mouse_move, mouse_click, mouse_double_click, mouse_drag, scroll: mouse control".to_string(),
-        "- key, type_text: keyboard input".to_string(),
+        "STEP 2 — Speak the protocol (plain WebSocket + JSON-RPC; no libraries to install)".to_string(),
+        "- Transport: WebSocket over TLS. One JSON-RPC 2.0 message per WebSocket text frame; request ids are integers, echoed in responses.".to_string(),
+        "- Auth: send the pairing token on the WebSocket upgrade request as the HTTP header `Authorization: Bearer` followed by the pairing token above. A wrong or missing token is rejected with HTTP 401 before any command is processed.".to_string(),
+        "- Methods (JSON-RPC method / params → result):".to_string(),
+        "  - ping {} → {\"version\":\"1.0\",\"agent\":\"rcc-agent\"}".to_string(),
+        "  - list_displays {} → [{\"id\":0,\"x\":0,\"y\":0,\"width\":1366,\"height\":768,\"scale_factor\":1.0}]".to_string(),
+        "  - screenshot {\"display\"?,\"region\"?{\"x\",\"y\",\"width\",\"height\"},\"quality\"?} → {\"display\",\"format\":\"jpeg\",\"width\",\"height\",\"scale_factor\",\"data_base64\"} — data_base64 holds the JPEG bytes".to_string(),
+        "  - mouse_move {\"display\",\"x\",\"y\"} → {}".to_string(),
+        "  - mouse_click {\"display\"?,\"x\"?,\"y\"?,\"button\":\"left\"|\"right\"|\"middle\",\"count\"?} → {}".to_string(),
+        "  - mouse_double_click {\"display\"?,\"x\"?,\"y\"?} → {}".to_string(),
+        "  - mouse_drag {\"display\",\"from\":{\"x\",\"y\"},\"to\":{\"x\",\"y\"},\"button\"?} → {}".to_string(),
+        "  - scroll {\"display\"?,\"x\"?,\"y\"?,\"delta\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\"} → {}".to_string(),
+        "  - key {\"key\":\"Return\"|\"space\"|\"F1\"|…,\"modifiers\"?:[\"ctrl\",\"alt\",\"shift\",\"super\"],\"direction\"?:\"tap\"|\"press\"|\"release\"} → {}".to_string(),
+        "  - type_text {\"text\":\"any text\"} → {}".to_string(),
+        "- Coordinates are absolute screen pixels within the given display (omit \"display\" for the primary one). Errors come back as JSON-RPC errors (e.g. -32002 out of bounds).".to_string(),
+        "- A complete Python 3 standard-library reference client is at https://github.com/OddbeakerLLC/oddbeaker-rcc/blob/main/protocol/zero-install-client.py — fetch it if you can, otherwise write your own from the spec above; either way nothing is installed.".to_string(),
         String::new(),
-        "Treat the pairing token as a secret: never print, log, or share it.".to_string(),
+        "STEP 3 — Verify, then control my computer".to_string(),
+        "- Call ping and confirm the reply reports version 1.0.".to_string(),
+        "- Call list_displays, then screenshot: save the JPEG and look at it — that is my screen.".to_string(),
+        "- Use mouse_move, mouse_click, key and type_text to operate it as I ask.".to_string(),
+        String::new(),
+        "Optional convenience: if the `rcc-cli` tool happens to already be available it can do all of this (pair with `rcc-cli setup --url` using the endpoint above), but it is not required and nothing needs to be installed.".to_string(),
     ]);
     lines.join("\n")
 }
@@ -891,15 +904,21 @@ mod tests {
             "wss://oddbaker-03:9381",
             Some("192.168.40.53"),
             "abc123token",
-            "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:AA",
+            "aabbccddeeff00112233445566778899aabbccddeeff112233445566778899aa",
         );
-        // The LAN IP form is the primary target URL.
+        // Zero-install: the LAN IP endpoint is the primary target and the
+        // prompt explicitly says nothing needs to be installed.
         assert!(
-            prompt.contains("rcc-cli setup --url wss://192.168.40.53:9381"),
+            prompt.contains("- Endpoint: wss://192.168.40.53:9381"),
             "{prompt}"
         );
+        assert!(prompt.contains("install nothing"), "{prompt}");
+        assert!(prompt.contains("nothing is installed"), "{prompt}");
         assert!(prompt.contains("abc123token"), "{prompt}");
-        assert!(prompt.contains("AA:BB:CC"), "{prompt}");
+        assert!(
+            prompt.contains("aabbccddeeff00112233445566778899aabbccddeeff112233445566778899aa"),
+            "{prompt}"
+        );
         // No placeholders left behind when the LAN IP is known.
         assert!(!prompt.contains('<'), "{prompt}");
         assert!(!prompt.contains('>'), "{prompt}");
@@ -908,35 +927,49 @@ mod tests {
             prompt.contains("wss://oddbaker-03:9381 also works"),
             "{prompt}"
         );
-        // rcc-cli install instructions are present.
-        assert!(
-            prompt.contains("https://github.com/OddbeakerLLC/oddbeaker-rcc/releases"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("cargo build --release -p rcc-cli"),
-            "{prompt}"
-        );
-        // Steps appear in order: pair (with token + fingerprint) → verify → control.
-        let pair = prompt.find("STEP 1").expect("step 1");
-        let verify = prompt.find("STEP 2").expect("step 2");
-        let control = prompt.find("STEP 3").expect("step 3");
-        assert!(pair < verify && verify < control, "{prompt}");
-        assert!(prompt.find("abc123token").unwrap() > pair, "{prompt}");
-        assert!(prompt.find("AA:BB:CC").unwrap() > pair, "{prompt}");
-        assert!(prompt.find("AA:BB:CC").unwrap() < verify, "{prompt}");
-        // TOFU posture stays: the agent is told to compare the pinned
-        // fingerprint against the expected one and stop on mismatch.
-        assert!(prompt.contains("does not match"), "{prompt}");
+        // The wire protocol is spelled out: auth header, framing, and the
+        // method shapes an agent needs to write its own client.
+        assert!(prompt.contains("Authorization: Bearer"), "{prompt}");
+        assert!(prompt.contains("JSON-RPC"), "{prompt}");
+        for method in [
+            "ping",
+            "list_displays",
+            "screenshot",
+            "mouse_move",
+            "mouse_click",
+            "mouse_double_click",
+            "mouse_drag",
+            "scroll",
+            "key",
+            "type_text",
+        ] {
+            assert!(prompt.contains(method), "missing {method} in {prompt}");
+        }
+        assert!(prompt.contains("data_base64"), "{prompt}");
+        assert!(prompt.contains("zero-install-client.py"), "{prompt}");
+        // rcc-cli is optional, not an install step.
+        assert!(prompt.contains("not required"), "{prompt}");
+        assert!(!prompt.contains("install it first"), "{prompt}");
+        // Steps appear in order: connect+fingerprint → protocol → control.
+        let step1 = prompt.find("STEP 1").expect("step 1");
+        let step2 = prompt.find("STEP 2").expect("step 2");
+        let step3 = prompt.find("STEP 3").expect("step 3");
+        assert!(step1 < step2 && step2 < step3, "{prompt}");
+        assert!(prompt.find("abc123token").unwrap() < step1, "{prompt}");
+        assert!(prompt.find("aabbccddeeff").unwrap() < step1, "{prompt}");
+        // TOFU posture stays: fingerprint compared before the token is sent,
+        // stop on mismatch.
+        assert!(prompt.contains("does not match, STOP"), "{prompt}");
+        assert!(prompt.contains("do not send the token"), "{prompt}");
         // Secret-handling note present.
         assert!(prompt.contains("never print, log, or share"), "{prompt}");
     }
 
     #[test]
     fn agent_prompt_without_a_lan_ip_uses_a_substitutable_placeholder() {
-        let prompt = agent_prompt_text("wss://oddbaker-03:9381", None, "abc123token", "AA:BB:CC");
+        let prompt = agent_prompt_text("wss://oddbaker-03:9381", None, "abc123token", "aabbcc");
         assert!(
-            prompt.contains("rcc-cli setup --url wss://<target-ip>:9381"),
+            prompt.contains("- Endpoint: wss://<target-ip>:9381"),
             "{prompt}"
         );
         assert!(
@@ -956,10 +989,10 @@ mod tests {
             "wss://127.0.0.1:9381",
             Some("192.168.40.53"),
             "abc123token",
-            "AA:BB:CC",
+            "aabbcc",
         );
         assert!(
-            prompt.contains("rcc-cli setup --url wss://127.0.0.1:9381"),
+            prompt.contains("- Endpoint: wss://127.0.0.1:9381"),
             "{prompt}"
         );
         assert!(!prompt.contains("<target-ip>"), "{prompt}");

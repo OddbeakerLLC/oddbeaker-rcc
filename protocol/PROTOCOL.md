@@ -70,6 +70,10 @@ Standard JSON-RPC 2.0 codes plus RCC protocol-specific codes in the server-error
 
 Error `data`, when present, is a JSON object with human-readable detail.
 
+## Zero-install clients
+
+No client program is required on the connecting machine: the protocol is plain TLS + WebSocket + JSON-RPC and is implementable with a standard library alone (manual SHA-256 fingerprint pin instead of CA verification, `Authorization: Bearer <token>` on the upgrade, one JSON-RPC message per text frame). See `docs/ZERO-INSTALL.md` for the information package and security posture, and `protocol/zero-install-client.py` for a complete Python 3 stdlib reference client. `rcc-cli` is an optional convenience, never a requirement.
+
 ## Versioning
 
 `ping` returns the agent's protocol version (`"1.0"` for this doc). Additive changes (new methods, new optional params) bump the minor version; breaking changes bump major and are avoided within v1.
