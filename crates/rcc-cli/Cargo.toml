@@ -10,7 +10,7 @@ description = "RCC client CLI: JSON-RPC client for any agent or script (agent-ag
 [dependencies]
 rcc-core = { workspace = true }
 rcc-transport = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-std"] }
 clap = { version = "4", features = ["derive"] }
 serde = "1"
 serde_json = "1"

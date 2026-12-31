@@ -15,6 +15,7 @@ use rcc_core::{
 };
 use rcc_transport::{client, PinStore};
 
+mod mcp;
 mod setup;
 
 #[derive(Parser, Debug)]
@@ -103,6 +104,22 @@ enum Command {
         method: String,
         /// Params as a JSON object literal, e.g. '{"x":100,"y":200}'.
         params: Option<String>,
+    },
+    /// Run an MCP (Model Context Protocol) server on stdin/stdout that
+    /// exposes the RCC operations as tools. Connects to the agent with the
+    /// usual --url/--token-file/--profile resolution; MCP-capable agent
+    /// frameworks then drive the machine with zero client code.
+    Mcp {
+        /// Agent URL, e.g. wss://host:9381 (same resolution as other
+        /// subcommands: flag > saved profile > loopback default).
+        #[arg(long)]
+        url: Option<String>,
+        /// File containing the pairing token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Named connection profile saved by `rcc-cli setup`.
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Move the mouse cursor to absolute coordinates.
     MouseMove {
@@ -319,6 +336,16 @@ async fn run() -> Result<(), String> {
         return setup::run_setup(&sargs, &pin_path).await;
     }
 
+    // The MCP server keeps the connection open for the whole stdio session.
+    if let Command::Mcp {
+        url,
+        token_file,
+        profile,
+    } = &args.command
+    {
+        return run_mcp(url.clone(), token_file.clone(), profile.clone(), &pin_path).await;
+    }
+
     // Flags > saved profile (named or default) > built-in loopback default.
     let config_path = rcc_transport::default_client_config_path()
         .unwrap_or_else(|| PathBuf::from("/nonexistent/rcc/config.json"));
@@ -346,6 +373,7 @@ async fn run() -> Result<(), String> {
     let response = match &args.command {
         // Handled (and returned) before the connect path above.
         Command::Setup { .. } => return Err("internal: setup reached the RPC dispatch path".into()),
+        Command::Mcp { .. } => return Err("internal: mcp reached the RPC dispatch path".into()),
         Command::Ping => conn.call(methods::PING, None).await,
         Command::ListDisplays => conn.call(methods::LIST_DISPLAYS, None).await,
         Command::Screenshot {
@@ -481,6 +509,40 @@ async fn run() -> Result<(), String> {
         _ => println!("{}", serde_json::to_string_pretty(&result).unwrap()),
     }
     Ok(())
+}
+
+/// MCP stdio server: connect like any other subcommand, then translate MCP
+/// `tools/call` frames into RCC JSON-RPC calls until stdin closes.
+async fn run_mcp(
+    url: Option<String>,
+    token_file: Option<PathBuf>,
+    profile: Option<String>,
+    pin_path: &std::path::Path,
+) -> Result<(), String> {
+    let config_path = rcc_transport::default_client_config_path()
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/rcc/config.json"));
+    let resolved = setup::resolve_connection(url, token_file, profile, &config_path)?;
+    let token = read_token(resolved.token_file.as_ref())?;
+    let host_key = host_key_of(&resolved.url)?;
+    let store = PinStore::load(pin_path);
+    let outcome = client::connect(&resolved.url, &token, &host_key, &store, pin_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(fp) = &outcome.newly_pinned {
+        eprintln!(
+            "first connect: pinned agent certificate fingerprint {fp} (saved to {})",
+            pin_path.display()
+        );
+    }
+    let mut conn = outcome.connection;
+    eprintln!(
+        "rcc-mcp: connected to {} — serving RCC tools on stdio (MCP {})",
+        resolved.url,
+        mcp::SUPPORTED_PROTOCOL_VERSIONS[mcp::SUPPORTED_PROTOCOL_VERSIONS.len() - 1]
+    );
+    let result = mcp::run_stdio(&mut conn).await;
+    conn.close().await;
+    result
 }
 
 /// Serialize typed params and issue one RPC call.

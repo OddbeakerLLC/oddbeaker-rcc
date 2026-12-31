@@ -74,6 +74,23 @@ Error `data`, when present, is a JSON object with human-readable detail.
 
 No client program is required on the connecting machine: the protocol is plain TLS + WebSocket + JSON-RPC and is implementable with a standard library alone (manual SHA-256 fingerprint pin instead of CA verification, `Authorization: Bearer <token>` on the upgrade, one JSON-RPC message per text frame). See `docs/ZERO-INSTALL.md` for the information package and security posture, and `protocol/zero-install-client.py` for a complete Python 3 stdlib reference client. `rcc-cli` is an optional convenience, never a requirement.
 
+## REST surface (v1.0, additive)
+
+For request/response-style clients the agent also serves a plain **HTTPS REST surface** alongside the WebSocket listener — same pairing token, same self-signed certificate (one fingerprint pins both surfaces), same dispatcher (audit log + consent indicator). Default bind: the WebSocket address with the port bumped by one (`wss://host:9381` → `https://host:9382`); `--rest-listen` overrides, `--no-rest` disables. One request per connection (`Connection: close`); bodies and responses are JSON.
+
+| Endpoint | Body | Result |
+|---|---|---|
+| `GET /ping` | — | `ping` result |
+| `GET /displays` | — | `list_displays` result |
+| `POST /screenshot` | `screenshot` params (empty body = defaults) | `screenshot` result |
+| `POST /input` | `{"method":"<input method>","params":{...}}` or a JSON **array** of those (run in order, stop at first error) | the op's result, or `{"results":[...]}` for a batch |
+
+Auth: `Authorization: Bearer <token>` on every request; wrong/missing → HTTP 401 with `{"error":{"code":-32000,...}}`. Success is HTTP 200 with the JSON-RPC `result` value; failures are HTTP 4xx/5xx with `{"error":{"code":<JSON-RPC code>,"message":"…"}}` — the protocol error codes are preserved in the body (mapping: invalid params/out-of-bounds → 400, auth → 401, permission denied → 403, unknown display/method → 404, unsupported → 501, backend/internal → 500). Every screenshot/input call is audited exactly as over WebSocket; each REST request counts as a session for its duration (the consent indicator reflects it).
+
+## MCP server (controller side)
+
+`rcc-cli mcp` runs a **Model Context Protocol server over stdio** (newline-delimited JSON-RPC) that exposes the ten methods above as MCP tools — MCP-capable agent frameworks connect with zero client code. The process connects to the agent as a normal RCC client (`--url`/`--token-file`/`--profile`, TOFU pin) and translates `tools/call` into JSON-RPC calls; `screenshot` returns an MCP image content block (`image/jpeg`, base64). Tool failures are reported as results with `isError: true` (MCP convention), never as protocol errors.
+
 ## Versioning
 
 `ping` returns the agent's protocol version (`"1.0"` for this doc). Additive changes (new methods, new optional params) bump the minor version; breaking changes bump major and are avoided within v1.
