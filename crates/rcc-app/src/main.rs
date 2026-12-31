@@ -389,6 +389,41 @@ impl eframe::App for RccApp {
         ui.add_space(12.0);
         ui.separator();
 
+        // "Connect from another computer": makes the app's role explicit —
+        // this window is the *controlled* side. The target address is not
+        // configured here at all; it lives on the controlling machine
+        // (`rcc-cli setup` / `--url` / saved profiles). This panel shows the
+        // address to use and the exact command to run over there.
+        egui::CollapsingHeader::new("Connect from another computer")
+            .default_open(true)
+            .show(ui, |ui| {
+                let Some(agent) = &self.agent else {
+                    ui.label("Enable control to see this machine's address.");
+                    return;
+                };
+                let url = agent.url();
+                ui.label("This machine is controlled at:");
+                ui.monospace(&url);
+                ui.add_space(4.0);
+                ui.label("On the computer that will do the controlling, run:");
+                ui.monospace(setup_command(&url));
+                ui.label(
+                    "…then paste the pairing token when prompted (Copy token below), or export \
+                     the handoff bundle and run `rcc-cli setup --bundle <file>`.",
+                );
+                if self.listen.ip().is_loopback() {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 205, 120),
+                        "This address is loopback-only (127.0.0.1) — other computers cannot \
+                         reach it. For control over the network, run the headless agent with a \
+                         wider listen address (rcc-agent --listen 0.0.0.0:9381); the GUI app \
+                         listens on loopback only.",
+                    );
+                }
+            });
+        ui.add_space(8.0);
+
         // Pairing token panel.
         let token = self.agent.as_ref().map(|a| a.token().to_string());
         ui.collapsing("Pairing token", |ui| {
@@ -490,6 +525,11 @@ fn probe_for_agent(listen: std::net::SocketAddr) -> bool {
     })
 }
 
+/// The exact command the controlling machine runs to pair with this one.
+fn setup_command(url: &str) -> String {
+    format!("rcc-cli setup --url {url}")
+}
+
 /// Last audit-log entry as a short human string (`ts method`), or None.
 fn read_last_audit(path: &std::path::Path) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
@@ -515,6 +555,14 @@ mod tests {
             .local_addr()
             .expect("local addr")
             .port()
+    }
+
+    #[test]
+    fn setup_command_embeds_the_url() {
+        assert_eq!(
+            setup_command("wss://192.168.40.53:9381"),
+            "rcc-cli setup --url wss://192.168.40.53:9381"
+        );
     }
 
     #[test]
