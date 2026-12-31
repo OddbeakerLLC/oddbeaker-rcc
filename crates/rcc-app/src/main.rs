@@ -21,9 +21,24 @@ use rcc_agent::server::{regenerate_token, start_agent, AgentConfig, AgentHandle}
 
 use crate::tray::{Tray, TrayAction, TrayState};
 
+mod autostart;
 mod tray;
 
 fn main() -> eframe::Result<()> {
+    // Windows: hold a named mutex for the process lifetime so the Inno Setup
+    // installer (AppMutex=RCC-App-Mutex) can detect a running RCC and ask the
+    // user to close it before upgrading/uninstalling. The handle is
+    // intentionally never closed — the OS reclaims it at process exit.
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "RCC-App-Mutex\0".encode_utf16().collect();
+        let _mutex = unsafe { CreateMutexW(None, false, PCWSTR::from_raw(name.as_ptr())) };
+        // Best-effort: a failure here only costs the installer its
+        // "RCC is running" prompt, never app functionality.
+    }
+
     let data_dir =
         rcc_transport::default_agent_data_dir().expect("no platform data directory available");
     let listen: std::net::SocketAddr = "127.0.0.1:9381".parse().expect("default listen addr");
@@ -57,11 +72,27 @@ struct RccApp {
     last_refresh: Option<Instant>,
     tray: Option<Tray>,
     hide_on_close: bool,
+    /// Whether this platform has launch-at-login support at all (drives UI).
+    autostart_supported: bool,
+    /// Current launch-at-login state (mirrors the OS setting).
+    launch_at_login: bool,
 }
 
 impl RccApp {
     fn new(data_dir: PathBuf, listen: std::net::SocketAddr) -> Self {
         let tray = Tray::new();
+        // Launch-at-login: read the OS state (the installer pre-sets it ON);
+        // on platforms without support yet the toggle is hidden.
+        let (autostart_supported, launch_at_login) = match autostart::is_enabled() {
+            Ok(on) => (true, on),
+            Err(autostart::AutostartError::Unsupported) => (false, false),
+            Err(e) => {
+                // Supported platform but the read failed — show the toggle
+                // (unchecked) and surface the error if the user touches it.
+                eprintln!("rcc-app: autostart state unavailable: {e}");
+                (true, false)
+            }
+        };
         let mut app = Self {
             data_dir,
             listen,
@@ -73,6 +104,8 @@ impl RccApp {
             last_refresh: None,
             hide_on_close: tray.is_some(),
             tray,
+            autostart_supported,
+            launch_at_login,
         };
         // Control starts ON: the point of the app is remote control, and the
         // operator decision is autostart-after-install ON (same posture).
@@ -112,6 +145,19 @@ impl RccApp {
             self.enable();
         } else {
             self.disable();
+        }
+    }
+
+    /// Apply a launch-at-login change from the window checkbox or the tray
+    /// menu. On failure the state is left untouched and the error surfaces in
+    /// the status message.
+    fn set_autostart(&mut self, on: bool) {
+        if on == self.launch_at_login {
+            return;
+        }
+        match autostart::set_enabled(on) {
+            Ok(()) => self.launch_at_login = on,
+            Err(e) => self.message = Some(e.to_string()),
         }
     }
 
@@ -175,6 +221,11 @@ impl RccApp {
             };
             tray.set_state(state);
         }
+        if self.autostart_supported {
+            if let Some(tray) = &mut self.tray {
+                tray.set_autostart(self.launch_at_login);
+            }
+        }
         self.last_refresh = Some(Instant::now());
     }
 }
@@ -186,6 +237,7 @@ impl eframe::App for RccApp {
         if let Some(action) = self.tray.as_mut().and_then(|t| t.poll()) {
             match action {
                 TrayAction::Toggle(on) => self.toggle(on),
+                TrayAction::Autostart(on) => self.set_autostart(on),
                 TrayAction::CopyToken => {
                     if let Some(agent) = &self.agent {
                         ctx.copy_text(agent.token().to_string());
@@ -248,6 +300,25 @@ impl eframe::App for RccApp {
             "When disabled, no new connections are accepted and active sessions are closed immediately.",
         );
         ui.add_space(8.0);
+
+        // Launch-at-login (Windows: HKCU Run key; the installer pre-sets it ON).
+        if self.autostart_supported {
+            let before = self.launch_at_login;
+            if ui
+                .checkbox(
+                    &mut self.launch_at_login,
+                    "Launch at login (start RCC when you log in)",
+                )
+                .changed()
+            {
+                self.set_autostart(self.launch_at_login);
+                if self.launch_at_login != before {
+                    // Revert the checkbox if the OS call failed.
+                    self.launch_at_login = before;
+                }
+            }
+            ui.add_space(8.0);
+        }
 
         // Status line.
         let sessions = self.agent.as_ref().map_or(0, |a| a.session_count());

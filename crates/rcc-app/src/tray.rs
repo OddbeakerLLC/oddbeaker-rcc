@@ -16,6 +16,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 pub enum TrayAction {
     /// The enable/disable item was toggled to this state.
     Toggle(bool),
+    /// The "Launch at login" item was toggled to this state.
+    Autostart(bool),
     CopyToken,
     ShowWindow,
     Quit,
@@ -32,10 +34,12 @@ pub enum TrayState {
 pub struct Tray {
     _tray: TrayIcon,
     toggle: CheckMenuItem,
+    autostart: CheckMenuItem,
     id_copy: MenuId,
     id_show: MenuId,
     id_quit: MenuId,
     last_state: Option<TrayState>,
+    last_autostart: Option<bool>,
 }
 
 impl Tray {
@@ -44,6 +48,7 @@ impl Tray {
     /// working standalone and closing it quits the app.
     pub fn new() -> Option<Tray> {
         let toggle = CheckMenuItem::new("Control enabled", true, true, None);
+        let autostart = CheckMenuItem::new("Launch at login", true, false, None);
         let copy = MenuItem::new("Copy pairing token", true, None);
         let show = MenuItem::new("Open RCC window", true, None);
         let quit = MenuItem::new("Quit", true, None);
@@ -54,6 +59,7 @@ impl Tray {
 
         let menu = Menu::new();
         menu.append(&toggle).ok()?;
+        menu.append(&autostart).ok()?;
         menu.append(&copy).ok()?;
         menu.append(&show).ok()?;
         menu.append(&quit).ok()?;
@@ -68,10 +74,12 @@ impl Tray {
         Some(Tray {
             _tray: tray,
             toggle,
+            autostart,
             id_copy,
             id_show,
             id_quit,
             last_state: None,
+            last_autostart: None,
         })
     }
 
@@ -81,6 +89,8 @@ impl Tray {
         while let Ok(event) = receiver.try_recv() {
             let action = if event.id == self.toggle.id() {
                 TrayAction::Toggle(self.toggle.is_checked())
+            } else if event.id == self.autostart.id() {
+                TrayAction::Autostart(self.autostart.is_checked())
             } else if event.id == self.id_copy {
                 TrayAction::CopyToken
             } else if event.id == self.id_show {
@@ -111,6 +121,16 @@ impl Tray {
             let _ = self._tray.set_icon(Some(icon));
         }
         let _ = self._tray.set_tooltip(Some(tooltip));
+    }
+
+    /// Reflect the launch-at-login checkbox (only when it actually changed, so
+    /// we never fight a menu the user currently has open).
+    pub fn set_autostart(&mut self, on: bool) {
+        if self.last_autostart == Some(on) {
+            return;
+        }
+        self.last_autostart = Some(on);
+        self.autostart.set_checked(on);
     }
 }
 

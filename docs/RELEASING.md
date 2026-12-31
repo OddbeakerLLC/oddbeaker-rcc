@@ -2,7 +2,10 @@
 
 Two ways to produce release binaries. Both produce the same artifacts: one
 `rcc-<target>.zip` per target containing `rcc-agent` (+ `rcc-agent.exe` on
-Windows) and `rcc-cli`.
+Windows), `rcc-cli`, and `rcc-app` (+ `rcc-app.exe` on Windows). The Windows
+release workflow additionally builds the per-user Inno Setup installer
+(`RCC-<version>-x64-setup.exe`, from `packaging/windows/rcc.iss`) and attaches
+it to the release.
 
 ## GitHub Actions (default distribution path)
 

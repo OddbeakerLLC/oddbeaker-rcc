@@ -3,3 +3,7 @@
 Cargo.lock.orig
 *.swp
 .DS_Store
+# Inno Setup build outputs (release workflow / local installer builds)
+packaging/windows/Output/
+packaging/windows/rcc-app.exe
+RCC-*-x64-setup.exe

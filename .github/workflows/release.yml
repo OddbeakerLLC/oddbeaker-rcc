@@ -34,7 +34,16 @@ jobs:
       - name: package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path target/${{ matrix.target }}/release/rcc-agent.exe,target/${{ matrix.target }}/release/rcc-cli.exe -DestinationPath rcc-${{ matrix.target }}.zip
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/rcc-agent.exe,target/${{ matrix.target }}/release/rcc-cli.exe,target/${{ matrix.target }}/release/rcc-app.exe -DestinationPath rcc-${{ matrix.target }}.zip
+      - name: build installer (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'rcc-app' } | Select-Object -ExpandProperty version
+          Copy-Item target/${{ matrix.target }}/release/rcc-app.exe packaging/windows/
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=$ver packaging/windows/rcc.iss
+          Move-Item packaging/windows/Output/RCC-$ver-x64-setup.exe RCC-$ver-x64-setup.exe
       - name: package (linux)
         if: runner.os == 'Linux'
         # -j junks the directory paths so the zip stores bare binary names.
@@ -46,6 +55,11 @@ jobs:
         with:
           name: rcc-${{ matrix.target }}
           path: rcc-${{ matrix.target }}.zip
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: rcc-windows-installer
+          path: RCC-*-x64-setup.exe
 
   release:
     needs: build
@@ -64,15 +78,17 @@ jobs:
         run: ls -la
       - uses: softprops/action-gh-release@v2
         with:
-          files: rcc-*.zip
+          files: |
+            rcc-*.zip
+            RCC-*-x64-setup.exe
           body: |
             RCC release binaries.
 
-            - `rcc-x86_64-pc-windows-msvc.zip` — Windows x86_64: `rcc-agent.exe` + `rcc-cli.exe`
+            - `RCC-<version>-x64-setup.exe` — Windows per-user installer (recommended): installs to `%LOCALAPPDATA%\RCC`, start-menu shortcut, launch-at-login ON by default. **Unsigned build**: SmartScreen will warn — choose "More info" → "Run anyway".
+            - `rcc-x86_64-pc-windows-msvc.zip` — Windows x86_64 portable zip: `rcc-app.exe` (GUI) + `rcc-agent.exe` + `rcc-cli.exe`
             - `rcc-x86_64-unknown-linux-gnu.zip` — Linux x86_64: `rcc-agent` + `rcc-cli`
 
-            Unzip, run `rcc-agent --print-token` to get the pairing token, start
-            `rcc-agent` (add `--listen 0.0.0.0:9381` for remote clients), then
+            Run `rcc-app` (GUI) or `rcc-agent --print-token` to get the pairing token, then
             `rcc-cli --url wss://<host>:9381 --token-file token.txt ping`.
       - name: mirror to dist branch
         shell: bash
