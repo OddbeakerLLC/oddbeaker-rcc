@@ -100,9 +100,10 @@ extern "C" {
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
-    fn CGEventCreateScrollEvent(
-        allocator: *const c_void,
+    fn CGEventCreateScrollWheelEvent2(
+        source: *const c_void,
         units: u32,
+        wheel_count: u32,
         wheel1: i32,
         wheel2: i32,
         wheel3: i32,
@@ -128,7 +129,7 @@ extern "C" {
         bitmap_info: u32,
     ) -> *mut c_void;
     fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: *mut c_void);
-    fn CGContextGetData(context: *mut c_void) -> *mut c_void;
+    fn CGBitmapContextGetData(context: *mut c_void) -> *mut c_void;
     fn CGPreflightScreenCaptureAccess() -> bool;
 }
 
@@ -298,9 +299,10 @@ impl PlatformBackend for MacOsBackend {
         };
         for _ in 0..params.delta.max(1) {
             let event = unsafe {
-                CGEventCreateScrollEvent(
+                CGEventCreateScrollWheelEvent2(
                     std::ptr::null(),
                     K_CG_SCROLL_EVENT_UNIT_LINE,
+                    2, // wheelCount: vertical + horizontal axes
                     wheel1,
                     wheel2,
                     0,
@@ -700,7 +702,7 @@ fn capture(params: &ScreenshotParams) -> Result<ScreenshotResult, RpcError> {
             image,
         );
     }
-    let data = unsafe { CGContextGetData(context) };
+    let data = unsafe { CGBitmapContextGetData(context) };
     if data.is_null() {
         unsafe {
             CFRelease(context);
