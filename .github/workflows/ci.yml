@@ -35,9 +35,29 @@ jobs:
             exit "$code"
           fi
       - name: build
-        run: cargo build --workspace
+        shell: bash
+        run: |
+          set +e
+          cargo build --workspace 2>&1 | tee build.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            tail -n 8 build.log | cut -c1-400 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$code"
+          fi
       - name: test
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set +e
+          cargo test --workspace 2>&1 | tee test.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            tail -n 8 test.log | cut -c1-400 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$code"
+          fi
 
   linux-x11-injection:
     # Linux/X11 is the dev/testing platform: Xvfb gives real injection tests
