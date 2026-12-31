@@ -62,6 +62,9 @@ pub fn start_agent(config: AgentConfig) -> Result<AgentHandle, String> {
     // main-thread-only) — the *binary* runs it in `main.rs`; the library
     // starts no indicator there (the GUI app's tray icon takes that role).
     let tracker = SessionTracker::new();
+    // `mut` is only exercised on non-macOS (the assignment below is cfg'd out
+    // there — macOS runs no indicator from the library).
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut indicator_stop = None;
     #[cfg(not(target_os = "macos"))]
     {
