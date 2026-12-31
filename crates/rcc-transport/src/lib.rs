@@ -174,6 +174,10 @@ pub struct HandoffBundle {
     pub url: String,
     pub token: String,
     pub cert_fingerprint: String,
+    /// REST surface URL (`https://host:port`), when the agent serves one.
+    /// Optional so bundles written before the REST surface still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_url: Option<String>,
 }
 
 impl HandoffBundle {
@@ -183,6 +187,7 @@ impl HandoffBundle {
             url,
             token,
             cert_fingerprint,
+            rest_url: None,
         }
     }
 

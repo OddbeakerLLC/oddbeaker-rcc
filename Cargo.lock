@@ -2538,8 +2538,10 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "rcc-core",
  "rcc-transport",
+ "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "windows",
  "x11rb",
 ]

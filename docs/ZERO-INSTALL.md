@@ -2,6 +2,8 @@
 
 Status: canonical design for connecting to an RCC agent **with nothing to download, find, or install on the connecting machine**. Operator requirement (2026-12-31): the user hands any general coding agent (Claude Code, Codex, Hermes Agent, AntiGravity, …) the information package below, and that agent bootstraps its own client on the spot using only the runtime it already has (bash/python/node). `rcc-cli` remains an optional convenience, never a requirement.
 
+**2026-12-31 update — REST is now the simplest path.** The agent also serves a plain HTTPS REST surface (`GET /ping`, `GET /displays`, `POST /screenshot`, `POST /input`; same token, same certificate, same audit log — see `protocol/PROTOCOL.md` §REST surface), which needs no WebSocket framing at all: any runtime that can make a TLS HTTP request can drive the machine. The pairing prompt leads with REST and keeps the WebSocket JSON-RPC spec below as the documented alternative. `rcc-cli mcp` additionally exposes the same operations as an MCP (Model Context Protocol) stdio server for MCP-capable frameworks.
+
 ## 1. The information package
 
 Everything the connecting agent needs fits in four values plus one protocol summary (the pairing prompt in `crates/rcc-app` embeds all of it):

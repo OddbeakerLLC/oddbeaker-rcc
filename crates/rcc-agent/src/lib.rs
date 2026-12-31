@@ -5,5 +5,6 @@
 pub mod audit;
 pub mod backend;
 pub mod consent;
+pub mod rest;
 pub mod rpc;
 pub mod server;

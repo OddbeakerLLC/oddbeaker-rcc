@@ -76,6 +76,12 @@ impl TlsIdentity {
             .with_single_cert(vec![cert], key)
             .map_err(|e| TransportError::Tls(format!("server config: {e}")))
     }
+
+    /// TLS acceptor for this identity. Secondary surfaces (the REST listener)
+    /// reuse the same certificate so clients pin one fingerprint for both.
+    pub fn tls_acceptor(&self) -> Result<TlsAcceptor, TransportError> {
+        Ok(TlsAcceptor::from(Arc::new(self.server_config()?)))
+    }
 }
 
 /// Serve forever on `listener`: TLS-accept each connection, require
@@ -143,6 +149,12 @@ impl ServeGuard {
     /// Whether [`Self::shutdown`] has been called.
     pub fn is_stopped(&self) -> bool {
         self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Watch receiver signalled on shutdown: secondary serve loops (the REST
+    /// surface) select on it so they stop together with the WS listener.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop.subscribe()
     }
 
     fn register(&self, handle: tokio::task::AbortHandle) {

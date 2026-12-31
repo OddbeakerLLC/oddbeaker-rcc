@@ -87,6 +87,7 @@ async fn start_serve_stop_restart_lifecycle() {
 
     let mut handle = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("start agent");
@@ -136,6 +137,7 @@ async fn start_serve_stop_restart_lifecycle() {
     // Restart on the same data dir + port: same token still pairs.
     let mut handle2 = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("restart agent");
@@ -155,6 +157,7 @@ async fn regenerated_token_replaces_the_live_one() {
 
     let mut handle = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("start agent");
@@ -167,6 +170,7 @@ async fn regenerated_token_replaces_the_live_one() {
     assert_ne!(old_token, new_token);
     let mut handle2 = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("restart with new token");
@@ -197,6 +201,7 @@ async fn stop_without_clients_returns() {
     let port = free_port();
     let mut handle = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("start agent");

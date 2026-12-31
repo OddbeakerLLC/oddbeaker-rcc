@@ -23,6 +23,9 @@ pub struct AgentConfig {
     /// Address:port to bind (loopback by default; the GUI exposes an advanced
     /// setting for a LAN bind later).
     pub listen: SocketAddr,
+    /// Optional REST surface (HTTPS, same token + cert): `GET /ping`,
+    /// `GET /displays`, `POST /screenshot`, `POST /input`. `None` disables it.
+    pub rest_listen: Option<SocketAddr>,
     /// Data directory for token + TLS identity + audit log.
     pub data_dir: PathBuf,
 }
@@ -31,6 +34,7 @@ pub struct AgentConfig {
 /// the handle stops the agent.
 pub struct AgentHandle {
     listen: SocketAddr,
+    rest_listen: Option<SocketAddr>,
     data_dir: PathBuf,
     token: Arc<String>,
     fingerprint: String,
@@ -99,12 +103,34 @@ pub fn start_agent(config: AgentConfig) -> Result<AgentHandle, String> {
     std_listener
         .set_nonblocking(true)
         .map_err(|e| format!("bind {listen}: {e}"))?;
+    // REST surface (optional): bind eagerly too, but a conflict here only
+    // costs the REST endpoints — the WebSocket listener stays up.
+    let rest_listener = match config.rest_listen {
+        Some(rest_addr) => match std::net::TcpListener::bind(rest_addr) {
+            Ok(l) => {
+                if let Err(e) = l.set_nonblocking(true) {
+                    return Err(format!("bind {rest_addr}: {e}"));
+                }
+                Some((l, rest_addr))
+            }
+            Err(e) => {
+                eprintln!(
+                    "rcc-agent: WARNING: REST listener bind {rest_addr} failed: {e} — \
+                     continuing without the REST surface"
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let token_for_serve = Arc::clone(&token);
     let tracker_for_hooks = Arc::clone(&tracker);
     let audit_path = audit.path().to_path_buf();
     let dir_for_serve = dir.clone();
     let fingerprint_for_serve = fingerprint.clone();
     let guard_for_serve = Arc::clone(&guard);
+    let dispatcher_for_serve = Arc::clone(&dispatcher);
+    let rest_for_serve = rest_listener;
     let server_thread = std::thread::Builder::new()
         .name("rcc-agent-server".to_string())
         .spawn(move || {
@@ -129,6 +155,33 @@ pub fn start_agent(config: AgentConfig) -> Result<AgentHandle, String> {
                     audit_path.display(),
                     fingerprint_for_serve,
                 );
+                // REST surface: same token, same cert (one fingerprint for
+                // both), same dispatcher (audit + consent) — served
+                // concurrently with the WebSocket frame loop.
+                if let Some((std_rest, rest_addr)) = rest_for_serve {
+                    match tokio::net::TcpListener::from_std(std_rest) {
+                        Ok(rest_listener) => match identity.tls_acceptor() {
+                            Ok(acceptor) => {
+                                let shutdown = guard_for_serve.subscribe();
+                                tokio::spawn(crate::rest::serve_rest(
+                                    rest_listener,
+                                    acceptor,
+                                    Arc::clone(&token_for_serve),
+                                    (*dispatcher_for_serve).clone(),
+                                    Arc::clone(&tracker_for_hooks),
+                                    shutdown,
+                                ));
+                                eprintln!("rcc-agent: REST surface on https://{rest_addr}/ (GET /ping, GET /displays, POST /screenshot, POST /input)");
+                            }
+                            Err(e) => {
+                                eprintln!("rcc-agent: WARNING: REST TLS setup failed: {e}");
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("rcc-agent: WARNING: REST listener setup failed: {e}");
+                        }
+                    }
+                }
                 let hooks = SessionHooks {
                     on_connect: {
                         let tracker = Arc::clone(&tracker_for_hooks);
@@ -162,6 +215,7 @@ pub fn start_agent(config: AgentConfig) -> Result<AgentHandle, String> {
 
     Ok(AgentHandle {
         listen,
+        rest_listen: config.rest_listen,
         data_dir: dir,
         token,
         fingerprint,
@@ -221,14 +275,31 @@ impl AgentHandle {
         format!("wss://{shown}")
     }
 
+    /// `https://` URL of the REST surface, when enabled (same hostname rule
+    /// as `url()`; the same certificate serves both, so one fingerprint pins
+    /// both surfaces).
+    pub fn rest_url(&self) -> Option<String> {
+        self.rest_listen.map(|addr| {
+            let shown = match addr.to_string().split_once(':') {
+                Some(("0.0.0.0", port)) | Some(("::", port)) => {
+                    format!("{}:{port}", local_hostname())
+                }
+                _ => addr.to_string(),
+            };
+            format!("https://{shown}")
+        })
+    }
+
     /// Handoff bundle for the current token/URL/cert fingerprint (the GUI's
     /// "Export bundle" writes this 0600 via `rcc_transport::write_private`).
     pub fn handoff_bundle(&self) -> rcc_transport::HandoffBundle {
-        rcc_transport::HandoffBundle::new(
+        let mut bundle = rcc_transport::HandoffBundle::new(
             self.url(),
             self.token.to_string(),
             self.fingerprint.clone(),
-        )
+        );
+        bundle.rest_url = self.rest_url();
+        bundle
     }
 
     /// Stop the agent: no new connections, active sessions closed
@@ -326,6 +397,7 @@ mod tests {
         let port = free_port();
         let mut handle = start_agent(AgentConfig {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
+            rest_listen: None,
             data_dir: dir.clone(),
         })
         .expect("start agent");
@@ -353,6 +425,7 @@ mod tests {
         let port = free_port();
         let mut handle = start_agent(AgentConfig {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
+            rest_listen: None,
             data_dir: dir.clone(),
         })
         .expect("start agent");
@@ -395,6 +468,7 @@ mod tests {
         let dir = temp_dir("bindfail");
         let err = start_agent(AgentConfig {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
+            rest_listen: None,
             data_dir: dir.clone(),
         })
         .err()

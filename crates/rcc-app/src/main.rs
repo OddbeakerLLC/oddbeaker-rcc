@@ -27,6 +27,12 @@ mod tray;
 /// Default TCP port the in-process agent listens on (both Local and Remote).
 const DEFAULT_PORT: u16 = 9381;
 
+/// The REST surface address for a WebSocket listen address: same host, port
+/// bumped by one (9381 → 9382) — the same rule the headless agent uses.
+fn rest_addr_for(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    std::net::SocketAddr::new(addr.ip(), addr.port().saturating_add(1))
+}
+
 /// Control mode — what the in-process agent listens on. This replaces the old
 /// hardcoded loopback bind: the radio IS the configurable listen address.
 /// - Off: the agent is not listening at all (no incoming control).
@@ -107,10 +113,13 @@ fn local_lan_ip() -> Option<String> {
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 
-/// Split a `wss://host:port` URL into (host, port). Handles bracketed IPv6
-/// hosts; returns `None` for anything it does not understand.
-fn split_ws_url(url: &str) -> Option<(String, String)> {
-    let rest = url.strip_prefix("wss://")?;
+/// Split a `wss://host:port` or `https://host:port` URL into (host, port).
+/// Handles bracketed IPv6 hosts; returns `None` for anything it does not
+/// understand.
+fn split_authority(url: &str) -> Option<(String, String)> {
+    let rest = url
+        .strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("https://"))?;
     if let Some(stripped) = rest.strip_prefix('[') {
         let end = stripped.find(']')?;
         let port = stripped[end + 1..].strip_prefix(':')?;
@@ -125,7 +134,7 @@ fn split_ws_url(url: &str) -> Option<(String, String)> {
 /// without one, a placeholder the user substitutes is used. Loopback URLs pass
 /// through unchanged (remote control is not possible then anyway).
 fn prompt_target_url(url: &str, lan_ip: Option<&str>) -> String {
-    let Some((host, port)) = split_ws_url(url) else {
+    let Some((host, port)) = split_authority(url) else {
         return url.to_string();
     };
     if matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost" | "[::1]") {
@@ -137,33 +146,78 @@ fn prompt_target_url(url: &str, lan_ip: Option<&str>) -> String {
     }
 }
 
+/// The REST URL the copy-prompt presents: same LAN-IP preference as the
+/// WebSocket target (the REST listener is the WebSocket port + 1, same host,
+/// same certificate). Loopback URLs pass through unchanged.
+fn prompt_rest_url(rest_url: &str, lan_ip: Option<&str>) -> String {
+    let Some((host, port)) = split_authority(rest_url) else {
+        return rest_url.to_string();
+    };
+    if matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost" | "[::1]") {
+        return rest_url.to_string();
+    }
+    match lan_ip {
+        Some(ip) => format!("https://{ip}:{port}"),
+        None => format!("https://<target-ip>:{port}"),
+    }
+}
+
 /// The ready-to-paste prompt for the user's AI agent on the controlling
-/// machine: real address (LAN IP), real token, real cert fingerprint, and the
-/// compact wire-protocol spec — the zero-install path (docs/ZERO-INSTALL.md).
-/// The agent installs nothing: it writes its own tiny client from the spec
-/// (or fetches the reference script), checks the certificate fingerprint with
-/// stop-on-mismatch, then drives the machine. `rcc-cli` is mentioned only as
-/// an optional convenience.
-fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str, fingerprint: &str) -> String {
+/// machine: real address (LAN IP), real token, real cert fingerprint. When
+/// the agent serves the REST surface the prompt leads with it — plain HTTPS
+/// requests are the simplest path for a generic agent (operator request,
+/// 2026-12-31) — and keeps the WebSocket JSON-RPC protocol as a documented
+/// alternative. Without REST it falls back to the full zero-install
+/// WebSocket spec (docs/ZERO-INSTALL.md). The agent installs nothing either
+/// way; the certificate fingerprint is checked with stop-on-mismatch before
+/// the token is sent.
+fn agent_prompt_text(
+    url: &str,
+    rest_url: Option<&str>,
+    lan_ip: Option<&str>,
+    token: &str,
+    fingerprint: &str,
+) -> String {
     let target = prompt_target_url(url, lan_ip);
+    let rest = rest_url.map(|r| prompt_rest_url(r, lan_ip));
     let mut lines: Vec<String> = vec![
-        "I want you to control my computer using RCC (remote computer control). You need to install nothing: the connection details and protocol below are everything required to write a tiny client in a language you already have (Python 3, Node.js, …). Follow the steps in order.".to_string(),
+        if rest.is_some() {
+            "I want you to control my computer using RCC (remote computer control). The simplest path is a small HTTPS REST API — plain HTTPS requests with JSON bodies, no libraries to install. Follow the steps in order.".to_string()
+        } else {
+            "I want you to control my computer using RCC (remote computer control). You need to install nothing: the connection details and protocol below are everything required to write a tiny client in a language you already have (Python 3, Node.js, …). Follow the steps in order.".to_string()
+        },
         String::new(),
         "CONNECTION DETAILS".to_string(),
-        format!("- Endpoint: {target}"),
-        "- Pairing token (SECRET — never print, log, or share it; keep it in a temporary file readable only by you, or in memory, and delete it when the session ends):".to_string(),
-        format!("    {token}"),
-        "- Expected TLS certificate SHA-256 fingerprint:".to_string(),
-        format!("    {fingerprint}"),
     ];
-    if target.contains("<target-ip>") {
+    if let Some(rest) = &rest {
+        lines.push(format!("- REST endpoint (use this one): {rest}"));
+    }
+    lines.push(format!(
+        "- WebSocket endpoint{}: {target}",
+        if rest.is_some() { " (alternative)" } else { "" }
+    ));
+    lines.push(
+        "- Pairing token (SECRET — never print, log, or share it; keep it in a temporary file readable only by you, or in memory, and delete it when the session ends):".to_string(),
+    );
+    lines.push(format!("    {token}"));
+    lines.push(format!(
+        "- Expected TLS certificate SHA-256 fingerprint{}:",
+        if rest.is_some() {
+            " (the same self-signed certificate serves both endpoints)"
+        } else {
+            ""
+        }
+    ));
+    lines.push(format!("    {fingerprint}"));
+    if target.contains("<target-ip>") || rest.as_deref().is_some_and(|r| r.contains("<target-ip>"))
+    {
         lines.push(
             "Replace <target-ip> with this computer's IP address on your network (run `ipconfig` on Windows or `ip addr` on Linux/macOS on my machine to find it).".to_string(),
         );
     }
     // Hostname alternative: only worth mentioning when the host is a name
     // (not an IP literal) and the primary form is not that hostname already.
-    if let Some((host, port)) = split_ws_url(url) {
+    if let Some((host, port)) = split_authority(url) {
         let hostname_url = format!("wss://{host}:{port}");
         if host.parse::<std::net::IpAddr>().is_err()
             && host != "localhost"
@@ -179,6 +233,56 @@ fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str, fingerprint: 
         "STEP 1 — Connect and check the certificate".to_string(),
         "My computer's agent uses a self-signed TLS certificate. Connect over TLS with certificate-authority verification disabled, compute the SHA-256 hash of the peer certificate (DER form), and compare it to the expected fingerprint above. If it does not match, STOP: do not send the token, and tell me — the endpoint is not my machine.".to_string(),
         String::new(),
+    ]);
+    if rest.is_some() {
+        lines.extend(rest_steps());
+    } else {
+        lines.extend(ws_steps());
+    }
+    if rest.is_some() {
+        lines.push(String::new());
+        lines.push(format!(
+            "Alternative — WebSocket + JSON-RPC: the same agent also speaks JSON-RPC 2.0 over TLS WebSocket at {target} (one message per text frame, Bearer token on the upgrade; methods ping, list_displays, screenshot, mouse_move, mouse_click, mouse_double_click, mouse_drag, scroll, key, type_text). Full protocol: https://github.com/OddbeakerLLC/oddbeaker-rcc/blob/main/protocol/PROTOCOL.md — a complete Python 3 standard-library reference client: https://github.com/OddbeakerLLC/oddbeaker-rcc/blob/main/protocol/zero-install-client.py"
+        ));
+    }
+    lines.push(String::new());
+    lines.push(
+        "Optional convenience: if the `rcc-cli` tool happens to already be available it can do all of this (pair with `rcc-cli setup --url` using the WebSocket endpoint above), and `rcc-cli mcp` exposes the same operations as an MCP (Model Context Protocol) server over stdio for MCP-capable agent frameworks. Neither is required and nothing needs to be installed.".to_string(),
+    );
+    lines.join("\n")
+}
+
+/// The REST-first STEP 2/3 block: the whole control surface in four plain
+/// HTTPS endpoints.
+fn rest_steps() -> Vec<String> {
+    vec![
+        "STEP 2 — Use the REST API (plain HTTPS + JSON)".to_string(),
+        "- Auth: send the pairing token on every request as the header `Authorization: Bearer` followed by the token. A wrong or missing token is rejected with HTTP 401 before anything is processed.".to_string(),
+        "- GET /ping → {\"version\":\"1.0\",\"agent\":\"rcc-agent\"}".to_string(),
+        "- GET /displays → [{\"id\":0,\"x\":0,\"y\":0,\"width\":1366,\"height\":768,\"scale_factor\":1.0}]".to_string(),
+        "- POST /screenshot — body {\"display\"?,\"region\"?{\"x\",\"y\",\"width\",\"height\"},\"quality\"?} → {\"display\",\"format\":\"jpeg\",\"width\",\"height\",\"scale_factor\",\"data_base64\"} — data_base64 holds the JPEG bytes".to_string(),
+        "- POST /input — body is one operation, e.g. {\"method\":\"mouse_move\",\"params\":{\"x\":100,\"y\":200}} → its result ({} for the input operations). All operations (method → params):".to_string(),
+        "    mouse_move {\"display\"?,\"x\",\"y\"}".to_string(),
+        "    mouse_click {\"display\"?,\"x\"?,\"y\"?,\"button\":\"left\"|\"right\"|\"middle\",\"count\"?}".to_string(),
+        "    mouse_double_click {\"display\"?,\"x\"?,\"y\"?}".to_string(),
+        "    mouse_drag {\"display\"?,\"from\":{\"x\",\"y\"},\"to\":{\"x\",\"y\"},\"button\"?}".to_string(),
+        "    scroll {\"display\"?,\"x\"?,\"y\"?,\"delta\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\"}".to_string(),
+        "    key {\"key\":\"Return\"|\"space\"|\"F1\"|…,\"modifiers\"?:[\"ctrl\",\"alt\",\"shift\",\"super\"],\"direction\"?:\"tap\"|\"press\"|\"release\"}".to_string(),
+        "    type_text {\"text\":\"any text\"}".to_string(),
+        "  A JSON array of these objects runs the operations in order and stops at the first error.".to_string(),
+        "- Coordinates are absolute screen pixels within the given display (omit \"display\" for the primary one). Errors come back as an HTTP 4xx/5xx status with {\"error\":{\"code\":-32002,\"message\":\"...\"}} (JSON-RPC error codes; -32002 out of bounds, -32001 unknown display).".to_string(),
+        String::new(),
+        "STEP 3 — Verify, then control my computer".to_string(),
+        "- GET /ping and confirm the reply reports version 1.0.".to_string(),
+        "- GET /displays, then POST /screenshot: base64-decode data_base64 and look at the JPEG — that is my screen.".to_string(),
+        "- POST /input to operate it as I ask.".to_string(),
+    ]
+}
+
+/// The WebSocket-only STEP 2/3 block (zero-install JSON-RPC spec), used when
+/// the agent serves no REST surface.
+fn ws_steps() -> Vec<String> {
+    vec![
         "STEP 2 — Speak the protocol (plain WebSocket + JSON-RPC; no libraries to install)".to_string(),
         "- Transport: WebSocket over TLS. One JSON-RPC 2.0 message per WebSocket text frame; request ids are integers, echoed in responses.".to_string(),
         "- Auth: send the pairing token on the WebSocket upgrade request as the HTTP header `Authorization: Bearer` followed by the pairing token above. A wrong or missing token is rejected with HTTP 401 before any command is processed.".to_string(),
@@ -200,10 +304,7 @@ fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str, fingerprint: 
         "- Call ping and confirm the reply reports version 1.0.".to_string(),
         "- Call list_displays, then screenshot: save the JPEG and look at it — that is my screen.".to_string(),
         "- Use mouse_move, mouse_click, key and type_text to operate it as I ask.".to_string(),
-        String::new(),
-        "Optional convenience: if the `rcc-cli` tool happens to already be available it can do all of this (pair with `rcc-cli setup --url` using the endpoint above), but it is not required and nothing needs to be installed.".to_string(),
-    ]);
-    lines.join("\n")
+    ]
 }
 
 fn main() -> eframe::Result<()> {
@@ -354,6 +455,7 @@ impl RccApp {
         };
         match start_agent(AgentConfig {
             listen: addr,
+            rest_listen: Some(rest_addr_for(addr)),
             data_dir: self.data_dir.clone(),
         }) {
             Ok(handle) => {
@@ -676,19 +778,30 @@ impl eframe::App for RccApp {
             let lan_ip = local_lan_ip();
             (
                 url.clone(),
+                a.rest_url(),
                 setup_command(&url),
-                agent_prompt_text(&url, lan_ip.as_deref(), a.token(), a.fingerprint()),
+                agent_prompt_text(
+                    &url,
+                    a.rest_url().as_deref(),
+                    lan_ip.as_deref(),
+                    a.token(),
+                    a.fingerprint(),
+                ),
             )
         });
         egui::CollapsingHeader::new("Connect from another computer")
             .default_open(true)
             .show(ui, |ui| {
-                let Some((url, setup, prompt)) = &conn else {
+                let Some((url, rest, setup, prompt)) = &conn else {
                     ui.label("Enable control to see this machine's address.");
                     return;
                 };
                 ui.label("This machine is controlled at:");
                 ui.monospace(url);
+                if let Some(rest) = rest {
+                    ui.label("REST surface for AI agents (simplest):");
+                    ui.monospace(rest);
+                }
                 ui.add_space(4.0);
                 ui.label("On the computer that will do the controlling, run:");
                 ui.monospace(setup);
@@ -902,18 +1015,22 @@ mod tests {
     fn agent_prompt_carries_the_real_address_token_and_fingerprint() {
         let prompt = agent_prompt_text(
             "wss://oddbaker-03:9381",
+            Some("https://oddbaker-03:9382"),
             Some("192.168.40.53"),
             "abc123token",
             "aabbccddeeff00112233445566778899aabbccddeeff112233445566778899aa",
         );
-        // Zero-install: the LAN IP endpoint is the primary target and the
+        // REST-first: the LAN-IP REST endpoint is the primary target and the
         // prompt explicitly says nothing needs to be installed.
         assert!(
-            prompt.contains("- Endpoint: wss://192.168.40.53:9381"),
+            prompt.contains("- REST endpoint (use this one): https://192.168.40.53:9382"),
             "{prompt}"
         );
-        assert!(prompt.contains("install nothing"), "{prompt}");
-        assert!(prompt.contains("nothing is installed"), "{prompt}");
+        assert!(
+            prompt.contains("- WebSocket endpoint (alternative): wss://192.168.40.53:9381"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("no libraries to install"), "{prompt}");
         assert!(prompt.contains("abc123token"), "{prompt}");
         assert!(
             prompt.contains("aabbccddeeff00112233445566778899aabbccddeeff112233445566778899aa"),
@@ -927,14 +1044,18 @@ mod tests {
             prompt.contains("wss://oddbaker-03:9381 also works"),
             "{prompt}"
         );
-        // The wire protocol is spelled out: auth header, framing, and the
-        // method shapes an agent needs to write its own client.
+        // The REST surface is spelled out: auth header, endpoints, and the
+        // operation shapes an agent needs to drive the machine.
         assert!(prompt.contains("Authorization: Bearer"), "{prompt}");
-        assert!(prompt.contains("JSON-RPC"), "{prompt}");
+        for endpoint in [
+            "GET /ping",
+            "GET /displays",
+            "POST /screenshot",
+            "POST /input",
+        ] {
+            assert!(prompt.contains(endpoint), "missing {endpoint} in {prompt}");
+        }
         for method in [
-            "ping",
-            "list_displays",
-            "screenshot",
             "mouse_move",
             "mouse_click",
             "mouse_double_click",
@@ -946,11 +1067,20 @@ mod tests {
             assert!(prompt.contains(method), "missing {method} in {prompt}");
         }
         assert!(prompt.contains("data_base64"), "{prompt}");
+        // The WebSocket protocol stays available as the documented
+        // alternative, with the full spec one link away.
+        assert!(
+            prompt.contains("Alternative — WebSocket + JSON-RPC"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("PROTOCOL.md"), "{prompt}");
         assert!(prompt.contains("zero-install-client.py"), "{prompt}");
+        // MCP is mentioned as an optional path.
+        assert!(prompt.contains("rcc-cli mcp"), "{prompt}");
         // rcc-cli is optional, not an install step.
-        assert!(prompt.contains("not required"), "{prompt}");
+        assert!(prompt.contains("nothing needs to be installed"), "{prompt}");
         assert!(!prompt.contains("install it first"), "{prompt}");
-        // Steps appear in order: connect+fingerprint → protocol → control.
+        // Steps appear in order: connect+fingerprint → REST API → control.
         let step1 = prompt.find("STEP 1").expect("step 1");
         let step2 = prompt.find("STEP 2").expect("step 2");
         let step3 = prompt.find("STEP 3").expect("step 3");
@@ -967,9 +1097,19 @@ mod tests {
 
     #[test]
     fn agent_prompt_without_a_lan_ip_uses_a_substitutable_placeholder() {
-        let prompt = agent_prompt_text("wss://oddbaker-03:9381", None, "abc123token", "aabbcc");
+        let prompt = agent_prompt_text(
+            "wss://oddbaker-03:9381",
+            Some("https://oddbaker-03:9382"),
+            None,
+            "abc123token",
+            "aabbcc",
+        );
         assert!(
-            prompt.contains("- Endpoint: wss://<target-ip>:9381"),
+            prompt.contains("- REST endpoint (use this one): https://<target-ip>:9382"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- WebSocket endpoint (alternative): wss://<target-ip>:9381"),
             "{prompt}"
         );
         assert!(
@@ -987,15 +1127,39 @@ mod tests {
     fn agent_prompt_keeps_a_loopback_url_unchanged() {
         let prompt = agent_prompt_text(
             "wss://127.0.0.1:9381",
+            Some("https://127.0.0.1:9382"),
             Some("192.168.40.53"),
             "abc123token",
             "aabbcc",
         );
         assert!(
-            prompt.contains("- Endpoint: wss://127.0.0.1:9381"),
+            prompt.contains("- REST endpoint (use this one): https://127.0.0.1:9382"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- WebSocket endpoint (alternative): wss://127.0.0.1:9381"),
             "{prompt}"
         );
         assert!(!prompt.contains("<target-ip>"), "{prompt}");
+    }
+
+    #[test]
+    fn agent_prompt_without_rest_keeps_the_full_websocket_spec() {
+        let prompt = agent_prompt_text(
+            "wss://oddbaker-03:9381",
+            None,
+            Some("192.168.40.53"),
+            "abc123token",
+            "aabbcc",
+        );
+        assert!(
+            prompt.contains("- WebSocket endpoint: wss://192.168.40.53:9381"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("REST endpoint"), "{prompt}");
+        assert!(prompt.contains("STEP 2 — Speak the protocol"), "{prompt}");
+        assert!(prompt.contains("list_displays"), "{prompt}");
+        assert!(prompt.contains("zero-install-client.py"), "{prompt}");
     }
 
     #[test]
@@ -1051,6 +1215,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rcc-app-probe-test-{}", std::process::id()));
         let mut handle = start_agent(AgentConfig {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
+            rest_listen: None,
             data_dir: dir,
         })
         .expect("agent starts");

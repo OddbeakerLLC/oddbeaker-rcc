@@ -20,7 +20,7 @@ v1 scope is exactly three capabilities, no more:
 
 ## Transport
 
-Primary path is **remote over the network from day one**: WebSocket over TLS with token authentication. Localhost UDS/stdio remain as conveniences for same-machine use but are not the primary path.
+Primary path is **remote over the network from day one**: WebSocket over TLS with token authentication. Localhost UDS/stdio remain as conveniences for same-machine use but are not the primary path. For request/response-style clients the agent also serves a plain **HTTPS REST surface** alongside the WebSocket listener (`GET /ping`, `GET /displays`, `POST /screenshot`, `POST /input` on the WebSocket port + 1 by default — same token, same certificate, same audit log; see `protocol/PROTOCOL.md` §REST surface), and `rcc-cli mcp` exposes the same operations as an **MCP (Model Context Protocol) server over stdio** so MCP-capable agent frameworks connect with zero client code.
 
 ## Setup & pairing (zero to paired via UI, not config files)
 
