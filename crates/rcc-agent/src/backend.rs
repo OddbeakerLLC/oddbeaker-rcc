@@ -1,8 +1,10 @@
 //! Platform screen-capture backends.
 //!
 //! One backend per platform, all implementing [`PlatformBackend`]. Linux/X11
-//! (x11rb, pure Rust) is the dev/testing platform from M1; Windows and macOS
-//! capture land in parallel milestones and return `UNSUPPORTED` until then.
+//! (x11rb, pure Rust) is the dev/testing platform from M1; Windows
+//! (SendInput/GDI) landed in M2–M4; macOS (CoreGraphics) is compile-gated in
+//! Phase A with runtime validation pending. Other platforms return
+//! `UNSUPPORTED`.
 
 use rcc_core::{
     DisplayInfo, KeyParams, MouseClickParams, MouseDoubleClickParams, MouseDragParams,
@@ -27,11 +29,13 @@ pub fn backend() -> Box<dyn PlatformBackend> {
     return Box::new(x11::X11Backend);
     #[cfg(target_os = "windows")]
     return Box::new(windows_backend::WindowsBackend);
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    return Box::new(macos_backend::MacOsBackend);
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     return Box::new(stub::StubBackend);
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn unsupported(what: &str) -> RpcError {
     RpcError::new(
         rcc_core::codes::UNSUPPORTED,
@@ -39,7 +43,7 @@ fn unsupported(what: &str) -> RpcError {
     )
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod stub {
     use super::*;
 
@@ -85,3 +89,16 @@ mod win_input;
 mod windows_backend;
 #[cfg(target_os = "linux")]
 mod x11;
+// Same pattern for the macOS backend: the keycode/scaling tables stay
+// compiled everywhere for unit tests; the CoreGraphics calls are macOS-only.
+#[cfg(target_os = "macos")]
+mod macos_backend;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod macos_keys;
+
+/// macOS only: warn at startup when the TCC permissions the backend needs
+/// (Accessibility, Screen Recording) are missing.
+#[cfg(target_os = "macos")]
+pub fn check_tcc_permissions() {
+    macos_backend::check_tcc_permissions();
+}

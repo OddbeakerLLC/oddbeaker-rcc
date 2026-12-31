@@ -130,7 +130,9 @@ pub fn platform_indicator() -> Option<Box<dyn ConsentIndicator>> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        // macOS and others: stub until the platform backend exists.
+        // macOS: the status-item indicator is driven on the main thread by
+        // `macos_indicator::run_main_loop` (AppKit is main-thread-only), not
+        // through this background-thread factory. Other platforms: stub.
         None
     }
 }
@@ -140,6 +142,9 @@ pub mod x11_indicator;
 
 #[cfg(target_os = "windows")]
 pub mod windows_indicator;
+
+#[cfg(target_os = "macos")]
+pub mod macos_indicator;
 
 #[cfg(test)]
 mod tests {

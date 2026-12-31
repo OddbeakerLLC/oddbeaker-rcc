@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for the RCC agent daemon (macOS).
+
+  The agent must run inside a logged-in GUI session: TCC permissions
+  (Accessibility, Screen Recording) and the window server are per-session, so
+  a headless SSH-style daemon cannot capture screens or inject input.
+
+  Install (per user):
+    mkdir -p ~/Library/LaunchAgents
+    cp com.oddbeaker.rcc-agent.plist ~/Library/LaunchAgents/
+    # adjust /usr/local/bin/rcc-agent and --listen if needed
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.oddbeaker.rcc-agent.plist
+    # or, older style: launchctl load ~/Library/LaunchAgents/com.oddbeaker.rcc-agent.plist
+
+  Remove:
+    launchctl bootout gui/$(id -u)/com.oddbeaker.rcc-agent
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.oddbeaker.rcc-agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/rcc-agent</string>
+        <!-- Loopback-only by default; pass 0.0.0.0:9381 to accept remote
+             clients (TLS + pairing token still required). -->
+        <string>--listen</string>
+        <string>127.0.0.1:9381</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- Interactive: the agent needs the GUI session (window server, TCC),
+         not background-priority scheduling. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/rcc-agent.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/rcc-agent.err.log</string>
+</dict>
+</plist>

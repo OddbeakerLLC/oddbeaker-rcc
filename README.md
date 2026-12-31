@@ -29,7 +29,7 @@ Primary path is **remote over the network from day one**: WebSocket over TLS wit
 
 ## Platforms
 
-All three platforms (Windows / macOS / Linux) are in scope from M0 in a single codebase — no platform-specific forks of the core. Linux/X11 (XTest) is the development and testing platform first (Xvfb in CI gives real injection tests); Windows and macOS backends land in parallel where feasible. Wayland is deferred.
+All three platforms (Windows / macOS / Linux) are in scope from M0 in a single codebase — no platform-specific forks of the core. Linux/X11 (XTest) is the development and testing platform first (Xvfb in CI gives real injection tests); Windows (SendInput/GDI) is hardware-validated; macOS (CoreGraphics) is implemented and compile-gated in CI, with runtime validation pending — see docs/MACOS.md. Wayland is deferred.
 
 ## License
 

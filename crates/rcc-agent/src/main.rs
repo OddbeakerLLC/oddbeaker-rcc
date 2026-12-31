@@ -2,11 +2,11 @@
 //!
 //! TLS WebSocket listener with pairing-token auth; dispatches `ping`,
 //! `list_displays`, `screenshot` and the seven input methods to the platform
-//! backend (Linux/X11 via x11rb, Windows via SendInput/GDI; macOS stubbed).
-//! M3 hardening: every input/screenshot call is appended to a local audit log
-//! and a visible consent banner is shown while a remote session is active.
-//! See `rcc_agent::rpc`, `rcc_agent::backend`, `rcc_agent::audit`,
-//! `rcc_agent::consent` and docs/SECURITY.md.
+//! backend (Linux/X11 via x11rb, Windows via SendInput/GDI, macOS via
+//! CoreGraphics). M3 hardening: every input/screenshot call is appended to a
+//! local audit log and a visible consent banner is shown while a remote
+//! session is active. See `rcc_agent::rpc`, `rcc_agent::backend`,
+//! `rcc_agent::audit`, `rcc_agent::consent` and docs/SECURITY.md.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -88,33 +88,48 @@ fn main() {
     let audit = rcc_agent::audit::AuditLog::new(dir.join("audit.log"));
     let dispatcher = Arc::new(rcc_agent::rpc::Dispatcher::new(Some(audit)));
 
-    // M3: consent indicator driven by authenticated-session count.
+    // macOS: warn at startup when the TCC permissions the backend needs are
+    // missing (input calls return PERMISSION_DENIED until they are granted).
+    #[cfg(target_os = "macos")]
+    rcc_agent::backend::check_tcc_permissions();
+
+    // M3: consent indicator driven by authenticated-session count. On macOS
+    // the indicator is an NSStatusItem driven on the main thread (AppKit is
+    // main-thread-only); the server moves to a background thread below.
     let tracker = rcc_agent::consent::SessionTracker::new();
-    let indicator = rcc_agent::consent::platform_indicator();
-    match &indicator {
-        Some(_) => eprintln!("rcc-agent: consent indicator active"),
-        None => eprintln!(
-            "rcc-agent: WARNING: no consent indicator available on this platform/display; \
-             remote sessions will not be visibly indicated"
-        ),
-    }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if let Some(indicator) = indicator {
-        let tracker_for_loop = Arc::clone(&tracker);
-        let stop_for_loop = Arc::clone(&stop);
-        std::thread::Builder::new()
-            .name("rcc-consent".to_string())
-            .spawn(move || {
-                rcc_agent::consent::run_indicator_loop(tracker_for_loop, indicator, stop_for_loop);
-            })
-            .expect("spawn consent indicator thread");
+    #[cfg(not(target_os = "macos"))]
+    {
+        let indicator = rcc_agent::consent::platform_indicator();
+        match &indicator {
+            Some(_) => eprintln!("rcc-agent: consent indicator active"),
+            None => eprintln!(
+                "rcc-agent: WARNING: no consent indicator available on this platform/display; \
+                 remote sessions will not be visibly indicated"
+            ),
+        }
+        if let Some(indicator) = indicator {
+            let tracker_for_loop = Arc::clone(&tracker);
+            let stop_for_loop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("rcc-consent".to_string())
+                .spawn(move || {
+                    rcc_agent::consent::run_indicator_loop(
+                        tracker_for_loop,
+                        indicator,
+                        stop_for_loop,
+                    );
+                })
+                .expect("spawn consent indicator thread");
+        }
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
-    runtime.block_on(async move {
+    let tracker_for_hooks = Arc::clone(&tracker);
+    let server = async move {
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .expect("bind listen address");
@@ -128,11 +143,11 @@ fn main() {
         );
         let hooks = SessionHooks {
             on_connect: {
-                let tracker = Arc::clone(&tracker);
+                let tracker = Arc::clone(&tracker_for_hooks);
                 Arc::new(move || tracker.session_started())
             },
             on_disconnect: {
-                let tracker = Arc::clone(&tracker);
+                let tracker = Arc::clone(&tracker_for_hooks);
                 Arc::new(move || tracker.session_ended())
             },
         };
@@ -148,7 +163,21 @@ fn main() {
         )
         .await
         .expect("server loop");
-    });
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        // AppKit (menu-bar consent indicator) must run on the main thread, so
+        // the server moves to a background thread on macOS.
+        let server_thread = std::thread::Builder::new()
+            .name("rcc-server".to_string())
+            .spawn(move || runtime.block_on(server))
+            .expect("spawn server thread");
+        rcc_agent::consent::macos_indicator::run_main_loop(Arc::clone(&tracker), Arc::clone(&stop));
+        let _ = server_thread.join();
+    }
+    #[cfg(not(target_os = "macos"))]
+    runtime.block_on(server);
 }
 
 /// Token handoff: print (and optionally write) everything a consumer needs to
