@@ -3,9 +3,12 @@
 //! Defines the JSON-RPC 2.0 envelope, the v1 method names, typed params/results
 //! and the protocol error codes so agent and client agree on the wire surface.
 //! No platform code and no transport code lives here; TLS/WebSocket framing is
-//! in `rcc-transport`, platform backends in `rcc-agent`.
+//! in `rcc-transport`, platform backends in `rcc-agent`, the shared MCP
+//! protocol core in [`mcp`].
 //!
 //! See `protocol/PROTOCOL.md` for the canonical wire documentation.
+
+pub mod mcp;
 
 use serde::{Deserialize, Serialize};
 
@@ -235,9 +238,10 @@ pub struct ScreenshotResult {
 }
 
 /// Mouse button for `mouse_click` / `mouse_drag`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseButton {
+    #[default]
     Left,
     Middle,
     Right,
@@ -299,6 +303,8 @@ pub struct MouseClickParams {
     pub x: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    /// Defaults to `left` (the documented wire shape marks it optional).
+    #[serde(default)]
     pub button: MouseButton,
     /// Number of clicks (1 = single, 2 = double); defaults to 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]

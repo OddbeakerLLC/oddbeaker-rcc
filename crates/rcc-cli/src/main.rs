@@ -24,8 +24,8 @@ mod setup;
     about = "RCC client: drive an rcc-agent over TLS+token auth"
 )]
 struct Args {
-    /// Agent URL, e.g. wss://host:9381. Defaults to the saved profile
-    /// (setup) or wss://127.0.0.1:9381.
+    /// Agent URL, e.g. https://host:9381. Defaults to the saved profile
+    /// (setup) or https://127.0.0.1:9381.
     #[arg(long)]
     url: Option<String>,
     /// File containing the pairing token (single line). Falls back to
@@ -87,6 +87,10 @@ enum Command {
         /// Display id (default: primary).
         #[arg(long)]
         display: Option<u64>,
+        /// Capture every display (POST /screenshot {"display":"all"});
+        /// writes screenshot-<id>.jpg per display.
+        #[arg(long)]
+        all: bool,
         /// Region as x,y,width,height (display-local pixels).
         #[arg(long, value_parser = parse_region)]
         region: Option<rcc_core::Region>,
@@ -380,16 +384,28 @@ async fn run() -> Result<(), String> {
             display,
             region,
             quality,
+            all,
             ..
         } => {
-            let params = ScreenshotParams {
-                display: *display,
-                region: region.clone(),
-                format: None, // jpeg default
-                quality: *quality,
-            };
-            let params = serde_json::to_value(&params).map_err(|e| e.to_string())?;
-            conn.call(methods::SCREENSHOT, Some(params)).await
+            if *all {
+                let mut params = serde_json::json!({ "display": "all" });
+                if let Some(q) = quality {
+                    params["quality"] = serde_json::json!(q);
+                }
+                if let Some(r) = region {
+                    params["region"] = serde_json::to_value(r).map_err(|e| e.to_string())?;
+                }
+                conn.call(methods::SCREENSHOT, Some(params)).await
+            } else {
+                let params = ScreenshotParams {
+                    display: *display,
+                    region: region.clone(),
+                    format: None, // jpeg default
+                    quality: *quality,
+                };
+                let params = serde_json::to_value(&params).map_err(|e| e.to_string())?;
+                conn.call(methods::SCREENSHOT, Some(params)).await
+            }
         }
         Command::Call { method, params } => {
             let params = match params {
@@ -490,21 +506,43 @@ async fn run() -> Result<(), String> {
 
     match &args.command {
         Command::Screenshot { out, .. } => {
-            let shot: rcc_core::ScreenshotResult =
-                serde_json::from_value(result).map_err(|e| e.to_string())?;
-            let bytes = base64_decode(&shot.data_base64)?;
-            let out = out
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("screenshot.jpg"));
-            std::fs::write(&out, &bytes).map_err(|e| format!("write {}: {e}", out.display()))?;
-            println!(
-                "wrote {} ({}x{}, display {}, {} bytes)",
-                out.display(),
-                shot.width,
-                shot.height,
-                shot.display,
-                bytes.len()
-            );
+            if result.is_array() {
+                // display:"all": one JPEG per display.
+                let dir = out.clone().unwrap_or_else(|| PathBuf::from("."));
+                for shot in result.as_array().unwrap() {
+                    let shot: rcc_core::ScreenshotResult =
+                        serde_json::from_value(shot.clone()).map_err(|e| e.to_string())?;
+                    let bytes = base64_decode(&shot.data_base64)?;
+                    let path = dir.join(format!("screenshot-{}.jpg", shot.display));
+                    std::fs::write(&path, &bytes)
+                        .map_err(|e| format!("write {}: {e}", path.display()))?;
+                    println!(
+                        "wrote {} ({}x{}, display {}, {} bytes)",
+                        path.display(),
+                        shot.width,
+                        shot.height,
+                        shot.display,
+                        bytes.len()
+                    );
+                }
+            } else {
+                let shot: rcc_core::ScreenshotResult =
+                    serde_json::from_value(result).map_err(|e| e.to_string())?;
+                let bytes = base64_decode(&shot.data_base64)?;
+                let out = out
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("screenshot.jpg"));
+                std::fs::write(&out, &bytes)
+                    .map_err(|e| format!("write {}: {e}", out.display()))?;
+                println!(
+                    "wrote {} ({}x{}, display {}, {} bytes)",
+                    out.display(),
+                    shot.width,
+                    shot.height,
+                    shot.display,
+                    bytes.len()
+                );
+            }
         }
         _ => println!("{}", serde_json::to_string_pretty(&result).unwrap()),
     }
@@ -557,12 +595,7 @@ async fn call_params<P: serde::Serialize>(
 }
 
 fn host_key_of(url: &str) -> Result<String, String> {
-    let rest = url
-        .strip_prefix("wss://")
-        .or_else(|| url.strip_prefix("ws://"))
-        .ok_or_else(|| "url must start with wss:// (or ws:// for tests)".to_string())?;
-    let host = rest.split('/').next().unwrap_or(rest);
-    Ok(host.to_string())
+    rcc_transport::client::authority_of(url).map_err(|e| e.to_string())
 }
 
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
@@ -615,14 +648,19 @@ mod tests {
     #[test]
     fn host_key_extracts_host_port() {
         assert_eq!(
-            host_key_of("wss://example.com:9381").unwrap(),
+            host_key_of("https://example.com:9381").unwrap(),
             "example.com:9381"
         );
         assert_eq!(
-            host_key_of("wss://127.0.0.1:9381/").unwrap(),
+            host_key_of("https://127.0.0.1:9381/").unwrap(),
             "127.0.0.1:9381"
         );
-        assert!(host_key_of("https://x").is_err());
+        // Pre-MVP wss:// profiles still resolve (same authority form).
+        assert_eq!(
+            host_key_of("wss://127.0.0.1:9381").unwrap(),
+            "127.0.0.1:9381"
+        );
+        assert!(host_key_of("ftp://x").is_err());
     }
 
     #[test]

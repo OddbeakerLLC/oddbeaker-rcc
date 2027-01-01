@@ -13,8 +13,13 @@
 //! - `GET /ping`      → `{"version":"1.0","agent":"rcc-agent"}`
 //! - `GET /displays`  → `[{"id":0,"x":0,"y":0,"width":1366,"height":768,"scale_factor":1.0}]`
 //! - `POST /screenshot` — body = `screenshot` params → `screenshot` result
+//!   (`{"display":"all"}` → a JSON array of per-display results)
 //! - `POST /input`    — body = `{"method":"<op>","params":{...}}` (or a JSON
 //!   array of those, run in order) → the op's result
+//! - `POST /mcp`      — one MCP (Model Context Protocol) JSON-RPC message →
+//!   its MCP response (MVP decision: the agent serves MCP-over-HTTP itself,
+//!   so MCP-native agents get native tools without running `rcc-cli mcp`;
+//!   same tool table as the stdio bridge, shared via `rcc_core::mcp`)
 //!
 //! Success is HTTP 200 with the JSON-RPC `result` value; failures are HTTP
 //! 4xx/5xx with `{"error":{"code":<JSON-RPC code>,"message":"…"}}`. One
@@ -22,6 +27,7 @@
 
 use std::sync::Arc;
 
+use rcc_core::mcp::{self, Action};
 use rcc_core::{codes, methods, Request, Response};
 use rcc_transport::TransportError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,18 +41,21 @@ const MAX_HEAD: usize = 16 * 1024;
 /// Largest request body we accept (type_text payloads are far below this).
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
-/// Serve the REST surface until `shutdown` fires. The listener must already
+/// Serve the REST surface until the guard fires. The listener must already
 /// be bound (eagerly, by `start_agent`, so bind conflicts surface as errors).
+/// Every in-flight request task is registered with the guard so `stop()`
+/// aborts them too (disable closes active sessions immediately).
 pub async fn serve_rest(
     listener: tokio::net::TcpListener,
     acceptor: TlsAcceptor,
     token: Arc<String>,
     dispatcher: Dispatcher,
     tracker: Arc<SessionTracker>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    guard: Arc<rcc_transport::server::ServeGuard>,
 ) -> Result<(), TransportError> {
+    let mut shutdown = guard.subscribe();
     // A shutdown that raced ahead of this subscribe must still be honored.
-    if *shutdown.borrow() {
+    if guard.is_stopped() {
         return Ok(());
     }
     loop {
@@ -61,12 +70,20 @@ pub async fn serve_rest(
         let token = Arc::clone(&token);
         let dispatcher = dispatcher.clone();
         let tracker = Arc::clone(&tracker);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if let Err(e) = handle_connection(acceptor, token, dispatcher, tracker, stream).await {
-                eprintln!("rcc-agent: rest connection ended ({peer}): {e}");
+                if rcc_transport::server::is_plaintext_probe(&e) {
+                    if cfg!(debug_assertions) {
+                        eprintln!("rcc-agent: non-TLS client on TLS port from {peer}");
+                    }
+                } else {
+                    eprintln!("rcc-agent: rest connection ended ({peer}): {e}");
+                }
             }
         });
+        guard.register(handle.abort_handle());
     }
+    guard.abort_connections();
     Ok(())
 }
 
@@ -83,6 +100,8 @@ async fn handle_connection(
     };
     let (status, body) = respond(req, &token, dispatcher, tracker).await;
     write_response(&mut tls, status, &body).await?;
+    // Close cleanly: rustls clients error on EOF without close_notify.
+    let _ = tls.shutdown().await;
     Ok(())
 }
 
@@ -231,10 +250,25 @@ async fn respond(
                     )
                 }
             };
+            // MVP API addition: {"display":"all"} screenshots every display
+            // and returns a JSON array of per-display results.
+            if params
+                .as_ref()
+                .and_then(|p| p.get("display"))
+                .and_then(|d| d.as_str())
+                == Some("all")
+            {
+                return respond_all_screenshots(params.unwrap(), dispatcher, tracker).await;
+            }
             call(dispatcher, tracker, methods::SCREENSHOT, params).await
         }
         ("POST", "/input") => respond_input(req.body, dispatcher, tracker).await,
-        ("GET", "/screenshot") | ("GET", "/input") | ("POST", "/ping") | ("POST", "/displays") => (
+        ("POST", "/mcp") => respond_mcp(req.body, dispatcher, tracker).await,
+        ("GET", "/screenshot")
+        | ("GET", "/input")
+        | ("GET", "/mcp")
+        | ("POST", "/ping")
+        | ("POST", "/displays") => (
             405,
             serde_json::json!({"error": {"code": codes::INVALID_REQUEST, "message": "method not allowed for this path"}}),
         ),
@@ -242,6 +276,102 @@ async fn respond(
             404,
             serde_json::json!({"error": {"code": codes::METHOD_NOT_FOUND, "message": "unknown path"}}),
         ),
+    }
+}
+
+/// `POST /screenshot` with `{"display":"all"}`: list the displays, then
+/// screenshot each one; the response is a JSON array of per-display
+/// `screenshot` results (MVP-SPEC §4, the one API addition). The first
+/// failure aborts with that error, same semantics as an input batch.
+async fn respond_all_screenshots(
+    params: serde_json::Value,
+    dispatcher: Dispatcher,
+    tracker: Arc<SessionTracker>,
+) -> (u16, serde_json::Value) {
+    let (status, displays) = call(
+        dispatcher.clone(),
+        Arc::clone(&tracker),
+        methods::LIST_DISPLAYS,
+        None,
+    )
+    .await;
+    if status != 200 {
+        return (status, displays);
+    }
+    let Some(ids) = displays.as_array().map(|a| {
+        a.iter()
+            .filter_map(|d| d.get("id").and_then(|v| v.as_u64()))
+            .collect::<Vec<_>>()
+    }) else {
+        return (
+            500,
+            serde_json::json!({"error": {"code": codes::INTERNAL_ERROR, "message": "list_displays returned an unexpected shape"}}),
+        );
+    };
+    let mut results = Vec::with_capacity(ids.len());
+    for id in ids {
+        let mut one = params.clone();
+        one["display"] = serde_json::json!(id);
+        let (status, value) = call(
+            dispatcher.clone(),
+            Arc::clone(&tracker),
+            methods::SCREENSHOT,
+            Some(one),
+        )
+        .await;
+        if status != 200 {
+            let mut value = value;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("completed".to_string(), serde_json::json!(results.len()));
+            }
+            return (status, value);
+        }
+        results.push(value);
+    }
+    (200, serde_json::json!(results))
+}
+
+/// `POST /mcp`: one MCP JSON-RPC message in, its MCP response out (MVP
+/// decision: MCP-over-HTTP served by the agent). Same auth as every other
+/// endpoint; `tools/call` runs through the same dispatcher (audit + consent)
+/// as the REST endpoints. Notifications get 202 (accepted, no response —
+/// MCP semantics); SSE streaming is out of MVP scope, so `GET /mcp` is 405.
+async fn respond_mcp(
+    body: Vec<u8>,
+    dispatcher: Dispatcher,
+    tracker: Arc<SessionTracker>,
+) -> (u16, serde_json::Value) {
+    let msg: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                serde_json::json!({"error": {"code": codes::PARSE_ERROR, "message": format!("invalid JSON body: {e}")}}),
+            )
+        }
+    };
+    match mcp::handle_value(&msg) {
+        Action::Reply(value) => (200, value),
+        Action::Nothing => (202, serde_json::json!({})),
+        Action::Tool { id, method, params } => {
+            let (status, value) = call(dispatcher, tracker, &method, params).await;
+            let outcome = if status == 200 {
+                Ok(value)
+            } else {
+                let err = value.get("error");
+                let code = err
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_i64())
+                    .unwrap_or(codes::INTERNAL_ERROR as i64) as i32;
+                let message = err
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("request failed")
+                    .to_string();
+                Err((code, message))
+            };
+            (200, mcp::tool_result(id, &method, outcome))
+        }
     }
 }
 
@@ -553,6 +683,145 @@ mod tests {
         // Without a display server the backend may fail differently, but an
         // out-of-bounds request must never be a 200.
         assert_ne!(status, 200, "{body}");
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_list_round_trips_over_http() {
+        let tracker = SessionTracker::new();
+        let (status, body) = respond(
+            request(
+                "POST",
+                "/mcp",
+                Some("Bearer secret"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.as_bytes().to_vec(),
+            ),
+            "secret",
+            dispatcher(),
+            Arc::clone(&tracker),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let tools = body["result"]["tools"].as_array().expect("tools array");
+        assert!(tools.len() >= 10, "{tools:?}");
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_runs_through_the_dispatcher() {
+        let tracker = SessionTracker::new();
+        let (status, body) = respond(
+            request(
+                "POST",
+                "/mcp",
+                Some("Bearer secret"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{}}}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            "secret",
+            dispatcher(),
+            Arc::clone(&tracker),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["result"]["isError"], false);
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(rcc_core::PROTOCOL_VERSION), "{text}");
+    }
+
+    #[tokio::test]
+    async fn mcp_notifications_get_202_and_unknown_tools_are_iserror() {
+        let tracker = SessionTracker::new();
+        let (status, _) = respond(
+            request(
+                "POST",
+                "/mcp",
+                Some("Bearer secret"),
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            "secret",
+            dispatcher(),
+            Arc::clone(&tracker),
+        )
+        .await;
+        assert_eq!(status, 202);
+
+        let (status, body) = respond(
+            request(
+                "POST",
+                "/mcp",
+                Some("Bearer secret"),
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"reboot"}}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            "secret",
+            dispatcher(),
+            Arc::clone(&tracker),
+        )
+        .await;
+        assert_eq!(status, 200);
+        // An unknown tool is an MCP protocol error reply (JSON-RPC error),
+        // not a tool result.
+        assert_eq!(body["error"]["code"], -32602, "{body}");
+    }
+
+    #[tokio::test]
+    async fn mcp_requires_auth_and_rejects_get() {
+        let tracker = SessionTracker::new();
+        let (status, _) = respond(
+            request("POST", "/mcp", None, b"{}".to_vec()),
+            "secret",
+            dispatcher(),
+            Arc::clone(&tracker),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        let (status, _) = respond(
+            request("GET", "/mcp", Some("Bearer secret"), Vec::new()),
+            "secret",
+            dispatcher(),
+            Arc::clone(&tracker),
+        )
+        .await;
+        assert_eq!(status, 405);
+    }
+
+    #[tokio::test]
+    async fn screenshot_display_all_is_a_protocol_error_or_a_result_array() {
+        // Environment-agnostic: with a display server (Xvfb) the "all" path
+        // returns a JSON array of per-display results; without one the
+        // backend error surfaces as a protocol error. Both are acceptable —
+        // what must never happen is a 404/400 route miss or a silent 200
+        // with a non-array body.
+        let tracker = SessionTracker::new();
+        let (status, body) = respond(
+            request(
+                "POST",
+                "/screenshot",
+                Some("Bearer secret"),
+                r#"{"display":"all"}"#.as_bytes().to_vec(),
+            ),
+            "secret",
+            dispatcher(),
+            Arc::clone(&tracker),
+        )
+        .await;
+        if status == 200 {
+            assert!(body.is_array(), "expected a per-display array: {body}");
+            for shot in body.as_array().unwrap() {
+                assert!(shot["data_base64"].is_string(), "{shot}");
+            }
+        } else {
+            assert!(
+                body["error"]["code"].is_i64(),
+                "expected a protocol error: {body}"
+            );
+        }
     }
 
     #[test]

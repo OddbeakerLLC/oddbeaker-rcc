@@ -1,6 +1,6 @@
 # RCC — MVP Specification (REST-only)
 
-Date: 2026-12-31 · Status: **DRAFT — awaiting operator (Tony) approval** · Supersedes, for MVP scope only, the transport decisions in `docs/2026-12-30-oddbeaker-rcc-spec.md` (that doc remains the v1 product spec; this doc defines the MVP delta). Scope source: operator-approved MVP scope relayed by hub 2026-12-31.
+Date: 2026-12-31 · Status: **APPROVED by the operator 2027-01-01 — built** · Operator decisions on the five open questions (§12): **(Q1) WebSocket deleted entirely** — not dormant; the WS transport code paths were removed in the MVP build. **(Q2) MCP-over-HTTP implemented in the MVP** — the agent serves MCP itself at `POST /mcp` (same token, same dispatcher), alongside the `rcc-cli mcp` stdio bridge; both share one tool table (`rcc_core::mcp`). **(Q3) Auth as recommended** — per-request Bearer token + `GET /ping` as the verification step; no login/session exchange. **(Q4) REST stays on 9381** — the single listening port. **(Q5) macOS stays deferred** — no Mac work in the MVP. Supersedes, for MVP scope only, the transport decisions in `docs/2026-12-30-oddbeaker-rcc-spec.md` (that doc remains the v1 product spec; this doc defines the MVP delta). Scope source: operator-approved MVP scope relayed by hub 2026-12-31.
 
 ## 1. MVP definition (operator scope, verbatim)
 

@@ -1,142 +1,140 @@
 #!/usr/bin/env python3
-"""RCC zero-install reference client — Python 3 standard library ONLY.
+"""RCC zero-install reference client — pure Python 3 standard library.
 
-Connects to an RCC agent (see protocol/PROTOCOL.md) with nothing installed:
-TLS with a manual SHA-256 certificate-fingerprint pin (stop on mismatch),
-WebSocket upgrade with the pairing token as a Bearer header, then one
-JSON-RPC 2.0 message per WebSocket text frame.
+Drives an rcc-agent's HTTPS REST surface with NOTHING installed: TLS with a
+manual SHA-256 certificate-fingerprint pin (stop-on-mismatch BEFORE the token
+is sent), `Authorization: Bearer <token>` on every request.
 
 Usage:
-  python3 zero-install-client.py <host> <port> <token-file> <sha256-fingerprint> ping
-  python3 zero-install-client.py <host> <port> <token-file> <sha256-fingerprint> list_displays
-  python3 zero-install-client.py <host> <port> <token-file> <sha256-fingerprint> screenshot [out.jpg]
-  python3 zero-install-client.py <host> <port> <token-file> <sha256-fingerprint> call <method> [json-params]
+  python3 zero-install-client.py --url https://192.168.1.10:9381 \
+      --token-file token.txt [--fingerprint <sha256-hex>] ping
+  python3 zero-install-client.py ... list_displays
+  python3 zero-install-client.py ... screenshot out.jpg [--display 0] [--region x,y,w,h] [--quality 80]
+  python3 zero-install-client.py ... call mouse_move '{"x":100,"y":200}'
 
-The token is read from the file (or RCC_TOKEN env) and is never printed.
-This file is a convenience: the protocol is small enough to reimplement from
-the spec in docs/ZERO-INSTALL.md in well under 100 lines.
+The token is read from the file (or RCC_TOKEN env) and never printed.
 """
-import base64, hashlib, json, os, socket, ssl, struct, sys
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import os
+import ssl
+import sys
 
 
-def connect(host, port, token, expected_fp):
-    raw = socket.create_connection((host, int(port)), timeout=10)
+def read_token(path: str) -> str:
+    if path:
+        with open(path) as f:
+            return f.read().strip()
+    tok = os.environ.get("RCC_TOKEN")
+    if not tok:
+        sys.exit("error: no --token-file and no RCC_TOKEN env var")
+    return tok.strip()
+
+
+def make_connection(host: str, port: int, expected_fp: str):
+    """TLS connection with a manual fingerprint pin. The token is sent only
+    after the peer certificate's SHA-256 matches the expected fingerprint."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE  # self-signed agent cert; pinned below
-    tls = ctx.wrap_socket(raw, server_hostname=host)
-    fp = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
-    if fp != expected_fp.strip().lower().replace(":", ""):
-        tls.close()
-        sys.exit(f"FINGERPRINT MISMATCH: expected {expected_fp}, got {fp} — "
-                 "stop, do not send the token, report this.")
-    key = base64.b64encode(os.urandom(16)).decode()
-    req = (f"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
-           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
-           f"Sec-WebSocket-Version: 13\r\nAuthorization: Bearer {token}\r\n\r\n")
-    tls.sendall(req.encode())
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        chunk = tls.recv(4096)
-        if not chunk:
-            sys.exit("connection closed during handshake")
-        buf += chunk
-    head, buf = buf.split(b"\r\n\r\n", 1)
-    if b" 101 " not in head.split(b"\r\n")[0]:
-        sys.exit(f"handshake failed (bad token or not an RCC agent): "
-                 f"{head.split(chr(13).encode())[0].decode(errors='replace')}")
-    accept = base64.b64encode(hashlib.sha1(
-        key.encode() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode()
-    ).digest()).decode()
-    if accept.encode() not in head:
-        sys.exit("handshake failed: bad Sec-WebSocket-Accept")
-    return tls, buf
+    ctx.verify_mode = ssl.CERT_NONE  # pin by fingerprint, not by CA
+    conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=15)
+    if expected_fp:
+        # Force the handshake now and check the pin before any request.
+        conn.connect()
+        der = conn.sock.getpeercert(True)
+        fp = hashlib.sha256(der).hexdigest()
+        if fp != expected_fp.lower():
+            conn.close()
+            sys.exit(
+                f"FINGERPRINT MISMATCH: expected {expected_fp}, server presented {fp}.\n"
+                "This is not the machine you paired with — do NOT send the token."
+            )
+    return conn
 
 
-def send_text(tls, text):
-    payload = text.encode()
-    mask = os.urandom(4)
-    header = bytearray([0x81])  # FIN + text opcode; client frames are masked
-    n = len(payload)
-    if n < 126:
-        header.append(0x80 | n)
-    elif n < 65536:
-        header.append(0x80 | 126)
-        header += struct.pack(">H", n)
-    else:
-        header.append(0x80 | 127)
-        header += struct.pack(">Q", n)
-    tls.sendall(bytes(header) + mask +
-                bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+def request(conn, method: str, path: str, body=None, token: str = ""):
+    headers = {"Authorization": f"Bearer {token}"}
+    payload = json.dumps(body) if body is not None else None
+    conn.request(method, path, body=payload, headers=headers)
+    resp = conn.getresponse()
+    data = resp.read()
+    return resp.status, data
 
 
-def recv_exact(tls, n, buf):
-    while len(buf) < n:
-        chunk = tls.recv(65536)
-        if not chunk:
-            sys.exit("connection closed")
-        buf += chunk
-    return buf[:n], buf[n:]
+def main() -> None:
+    p = argparse.ArgumentParser(add_help=True)
+    p.add_argument("--url", required=True, help="https://host:port of the agent")
+    p.add_argument("--token-file", default=None)
+    p.add_argument("--fingerprint", default=None, help="expected cert SHA-256 (hex); mismatch aborts")
+    p.add_argument("command", choices=["ping", "list_displays", "screenshot", "call"])
+    p.add_argument("arg", nargs="?", default=None, help="screenshot out.jpg | call method")
+    p.add_argument("arg2", nargs="?", default=None, help="call: params as a JSON object literal")
+    p.add_argument("--display", type=int, default=None)
+    p.add_argument("--all", action="store_true", dest="all_displays", help="screenshot every display")
+    p.add_argument("--region", default=None, help="x,y,width,height")
+    p.add_argument("--quality", type=int, default=None)
+    args = p.parse_args()
 
+    rest = args.url.removeprefix("https://").removeprefix("http://")
+    host, _, port = rest.partition(":")
+    port = int(port or 9381)
+    token = read_token(args.token_file)
 
-def recv_text(tls, buf):
-    h, buf = recv_exact(tls, 2, buf)
-    opcode, ln = h[0] & 0x0F, h[1] & 0x7F
-    if ln == 126:
-        b2, buf = recv_exact(tls, 2, buf)
-        ln = struct.unpack(">H", b2)[0]
-    elif ln == 127:
-        b8, buf = recv_exact(tls, 8, buf)
-        ln = struct.unpack(">Q", b8)[0]
-    payload, buf = recv_exact(tls, ln, buf)
-    if opcode == 0x8:  # close
-        sys.exit("agent closed the connection")
-    if opcode == 0x9:  # ping -> pong, then keep reading
-        tls.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
-        return recv_text(tls, buf)
-    if opcode != 0x1:
-        return recv_text(tls, buf)
-    return payload.decode(), buf
-
-
-def call(tls, buf, ident, method, params):
-    send_text(tls, json.dumps({"jsonrpc": "2.0", "id": ident,
-                               "method": method, "params": params}))
-    resp, buf = recv_text(tls, buf)
-    msg = json.loads(resp)
-    if "error" in msg:
-        sys.exit(f"{method} failed: {msg['error']}")
-    return msg["result"], buf
-
-
-def main():
-    if len(sys.argv) < 6:
-        sys.exit(__doc__)
-    host, port, token_file, fp, cmd = sys.argv[1:6]
-    token = os.environ.get("RCC_TOKEN") or open(token_file).read().strip()
-    tls, buf = connect(host, port, token, fp)
-    ident, results = 0, {}
-    def rpc(method, params):
-        nonlocal ident, buf
-        ident += 1
-        result, buf = call(tls, buf, ident, method, params)
-        return result
-    if cmd == "ping":
-        print(json.dumps(rpc("ping", {})))
-    elif cmd == "list_displays":
-        print(json.dumps(rpc("list_displays", {})))
-    elif cmd == "screenshot":
-        shot = rpc("screenshot", {})
-        out = sys.argv[6] if len(sys.argv) > 6 else "screenshot.jpg"
-        with open(out, "wb") as f:
-            f.write(base64.b64decode(shot["data_base64"]))
-        print(f"saved {out} ({shot['width']}x{shot['height']} {shot['format']})")
-    elif cmd == "call":
-        method = sys.argv[6]
-        params = json.loads(sys.argv[7]) if len(sys.argv) > 7 else {}
-        print(json.dumps(rpc(method, params)))
-    else:
-        sys.exit(f"unknown command {cmd}")
+    conn = make_connection(host, port, args.fingerprint or "")
+    try:
+        if args.command == "ping":
+            status, data = request(conn, "GET", "/ping", token=token)
+            print(json.dumps(json.loads(data), indent=2) if status == 200 else f"HTTP {status}: {data.decode()}")
+            sys.exit(0 if status == 200 else 1)
+        if args.command == "list_displays":
+            status, data = request(conn, "GET", "/displays", token=token)
+            print(json.dumps(json.loads(data), indent=2) if status == 200 else f"HTTP {status}: {data.decode()}")
+            sys.exit(0 if status == 200 else 1)
+        if args.command == "screenshot":
+            body = {}
+            if args.all_displays:
+                body["display"] = "all"
+            elif args.display is not None:
+                body["display"] = args.display
+            if args.region:
+                x, y, w, h = (int(v) for v in args.region.split(","))
+                body["region"] = {"x": x, "y": y, "width": w, "height": h}
+            if args.quality:
+                body["quality"] = args.quality
+            status, data = request(conn, "POST", "/screenshot", body, token)
+            if status != 200:
+                print(f"HTTP {status}: {data.decode()}")
+                sys.exit(1)
+            result = json.loads(data)
+            if isinstance(result, list):  # display:"all"
+                out = args.arg or "."
+                os.makedirs(out, exist_ok=True)
+                for shot in result:
+                    out = args.arg or "."
+                    path = os.path.join(out, f"screenshot-{shot['display']}.jpg")
+                    with open(path, "wb") as f:
+                        f.write(base64.b64decode(shot["data_base64"]))
+                    print(f"wrote {path} ({shot['width']}x{shot['height']}, display {shot['display']})")
+            else:
+                out = args.arg or "screenshot.jpg"
+                with open(out, "wb") as f:
+                    f.write(base64.b64decode(result["data_base64"]))
+                print(f"wrote {out} ({result['width']}x{result['height']}, display {result['display']})")
+            sys.exit(0)
+        if args.command == "call":
+            if not args.arg:
+                sys.exit("error: call needs a method name")
+            method = args.arg
+            raw = args.arg2
+            params = json.loads(raw) if raw else {}
+            status, data = request(conn, "POST", "/input", {"method": method, "params": params}, token)
+            print(json.dumps(json.loads(data), indent=2) if status == 200 else f"HTTP {status}: {data.decode()}")
+            sys.exit(0 if status == 200 else 1)
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

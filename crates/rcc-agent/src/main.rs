@@ -1,11 +1,12 @@
 //! rcc-agent — daemon on the controlled machine.
 //!
-//! TLS WebSocket listener with pairing-token auth; dispatches `ping`,
-//! `list_displays`, `screenshot` and the seven input methods to the platform
-//! backend (Linux/X11 via x11rb, Windows via SendInput/GDI, macOS via
-//! CoreGraphics). M3 hardening: every input/screenshot call is appended to a
-//! local audit log and a visible consent banner is shown while a remote
-//! session is active. The serve loop lives in the library
+//! HTTPS REST listener with pairing-token auth (the MVP's only network
+//! surface; default port 9381): `GET /ping`, `GET /displays`,
+//! `POST /screenshot`, `POST /input`, plus MCP-over-HTTP at `POST /mcp`.
+//! Dispatches to the platform backend (Linux/X11 via x11rb, Windows via
+//! SendInput/GDI, macOS via CoreGraphics). Every input/screenshot call is
+//! appended to a local audit log and a visible consent banner is shown while
+//! a remote session is active. The serve loop lives in the library
 //! (`rcc_agent::server`) so the GUI app can host the same agent in-process;
 //! this binary is the headless/CLI shell. See `rcc_agent::rpc`,
 //! `rcc_agent::backend`, `rcc_agent::audit`, `rcc_agent::consent` and
@@ -28,14 +29,6 @@ struct Args {
     /// 0.0.0.0:9381 to accept remote clients (TLS + token still required).
     #[arg(long)]
     listen: Option<String>,
-    /// Address:port for the REST surface (HTTPS; GET /ping, GET /displays,
-    /// POST /screenshot, POST /input — same token + cert). Default: the
-    /// --listen address with the port number incremented by one.
-    #[arg(long)]
-    rest_listen: Option<String>,
-    /// Disable the REST surface (WebSocket only).
-    #[arg(long, default_value_t = false)]
-    no_rest: bool,
     /// Data directory for token + TLS identity + audit log (default: platform data dir).
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -93,20 +86,6 @@ fn main() {
         .unwrap_or_else(|| "127.0.0.1:9381".to_string())
         .parse()
         .expect("parse --listen addr:port");
-    let rest_listen: Option<std::net::SocketAddr> = if args.no_rest {
-        None
-    } else {
-        match &args.rest_listen {
-            Some(raw) => Some(raw.parse().expect("parse --rest-listen addr:port")),
-            // Default: the WebSocket address with the port bumped by one
-            // (9381 → 9382). A port-65535 bind falls back to REST disabled.
-            None => listen
-                .port()
-                .checked_add(1)
-                .map(|port| std::net::SocketAddr::new(listen.ip(), port)),
-        }
-    };
-
     // macOS: warn at startup when the TCC permissions the backend needs are
     // missing (input calls return PERMISSION_DENIED until they are granted).
     #[cfg(target_os = "macos")]
@@ -117,7 +96,6 @@ fn main() {
     #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut handle = rcc_agent::server::start_agent(AgentConfig {
         listen,
-        rest_listen,
         data_dir: dir,
     })
     .unwrap_or_else(|e| {
@@ -160,22 +138,10 @@ fn run_handoff(
         }
         _ => listen.clone(),
     };
-    let url = format!("wss://{host}");
-    // The REST surface defaults to the WebSocket port + 1 (see main); the
-    // handoff prints it so consumers can pick the simpler HTTP surface.
-    let rest_url = listen
-        .split_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .and_then(|port| port.checked_add(1))
-        .map(|port| {
-            format!(
-                "https://{}:{port}",
-                host.rsplit_once(':').map(|(h, _)| h).unwrap_or(&host)
-            )
-        });
-    let mut bundle =
+    // MVP: the only surface is REST, so the handoff URL is the https:// one.
+    let url = format!("https://{host}");
+    let bundle =
         rcc_transport::HandoffBundle::new(url.clone(), token.to_string(), identity.fingerprint());
-    bundle.rest_url = rest_url.clone();
 
     let wrote_bundle = out.is_some();
     if let Some(path) = out {
@@ -190,9 +156,6 @@ fn run_handoff(
         rcc_core::PROTOCOL_VERSION
     );
     println!("  url:              {url}");
-    if let Some(rest) = &rest_url {
-        println!("  rest url:         {rest}");
-    }
     println!("  pairing token:    {token}");
     println!("  cert fingerprint: {}", identity.fingerprint());
     println!("  token file:       {}", dir.join("token").display());

@@ -1,11 +1,11 @@
-//! rcc-transport — TLS WebSocket transport shared by rcc-agent (server side)
+//! rcc-transport — TLS + token-auth plumbing shared by rcc-agent (server side)
 //! and rcc-cli (client side).
 //!
-//! Wire framing: **one JSON-RPC message per WebSocket text frame** (see
-//! protocol/PROTOCOL.md). Auth: the pairing token is presented as an
-//! `Authorization: Bearer <token>` header on the WebSocket upgrade request and
-//! is checked (constant-time) before the connection is accepted — no RPC is
-//! ever processed on an unauthenticated connection.
+//! The MVP wire surface is **HTTPS REST** (one request per connection; see
+//! protocol/PROTOCOL.md): the pairing token is presented as an
+//! `Authorization: Bearer <token>` header on every request and is checked
+//! (constant-time) before anything is processed — no RPC is ever performed
+//! for an unauthenticated caller.
 //!
 //! TLS: the agent generates a self-signed certificate on first run and serves
 //! TLS 1.2+ with it. The client pins the certificate by SHA-256 fingerprint on
@@ -29,8 +29,6 @@ pub enum TransportError {
     Tls(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("websocket error: {0}")]
-    Ws(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("config error: {0}")]

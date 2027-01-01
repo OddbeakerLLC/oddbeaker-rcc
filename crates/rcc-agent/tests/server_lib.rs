@@ -1,6 +1,7 @@
 //! Agent-as-library integration test (no X server needed): start_agent serves
-//! real clients, stop() closes active sessions immediately, toggle transitions
-//! land in the audit log, and the agent restarts cleanly on the same data dir.
+//! real REST clients, stop() refuses new requests and clears sessions, toggle
+//! transitions land in the audit log, and the agent restarts cleanly on the
+//! same data dir.
 
 use std::time::Duration;
 
@@ -83,47 +84,30 @@ async fn start_serve_stop_restart_lifecycle() {
     let dir = tempdir::TempDir::new();
     let pins = tempdir::TempDir::new();
     let port = free_port();
-    let url = format!("wss://127.0.0.1:{port}");
+    let url = format!("https://127.0.0.1:{port}");
 
     let mut handle = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
-        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("start agent");
 
-    // Real client round trip through the in-process agent.
+    // Real client round trip through the in-process agent (REST).
     let mut conn = connect_with_retry(&url, handle.token(), &pins).await;
     let resp = conn.call("ping", None).await.expect("ping");
     assert!(resp.error.is_none(), "ping error: {:?}", resp.error);
+    // Each REST request is a consent-tracked session for its duration; after
+    // the call completes the count is back to zero.
+    assert_eq!(handle.session_count(), 0, "no session leaks after a call");
 
-    // The authenticated connection registers as an active session.
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while handle.session_count() == 0 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(handle.session_count(), 1, "session tracked while connected");
-
-    // Disable closes active sessions: the open connection dies and the
-    // tracker clears.
+    // Disable: the listener shuts down; new requests fail.
     handle.stop();
     let call = tokio::time::timeout(Duration::from_secs(3), conn.call("ping", None)).await;
     assert!(
-        matches!(call, Err(_) | Ok(Err(_))),
-        "connection must be closed by stop(): {call:?}"
+        matches!(&call, Err(_) | Ok(Err(_))),
+        "requests must fail once the agent is stopped: {call:?}"
     );
     assert_eq!(handle.session_count(), 0, "sessions cleared on stop");
-
-    // New connections are refused while stopped.
-    let refused = connect(
-        &url,
-        handle.token(),
-        &url,
-        &PinStore::load(&pins.path.join("known_hosts.json")),
-        &pins.path.join("known_hosts.json"),
-    )
-    .await;
-    assert!(refused.is_err(), "stopped agent must refuse connections");
 
     // Audit log: control_enabled first, control_disabled last.
     let audit = std::fs::read_to_string(dir.path.join("audit.log")).unwrap();
@@ -137,7 +121,6 @@ async fn start_serve_stop_restart_lifecycle() {
     // Restart on the same data dir + port: same token still pairs.
     let mut handle2 = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
-        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("restart agent");
@@ -153,24 +136,22 @@ async fn regenerated_token_replaces_the_live_one() {
     let dir = tempdir::TempDir::new();
     let pins = tempdir::TempDir::new();
     let port = free_port();
-    let url = format!("wss://127.0.0.1:{port}");
+    let url = format!("https://127.0.0.1:{port}");
 
     let mut handle = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
-        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("start agent");
     let old_token = handle.token().to_string();
 
-    // Rotation flow: stop, mint a new token, start again — old clients fail
-    // 401 on their next connect, the new token pairs.
+    // Rotation flow: stop, mint a new token, start again — old-token clients
+    // get 401 (AUTH_FAILED) on their next request, the new token pairs.
     handle.stop();
     let new_token = regenerate_token(&dir.path).expect("regenerate");
     assert_ne!(old_token, new_token);
     let mut handle2 = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
-        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("restart with new token");
@@ -180,18 +161,10 @@ async fn regenerated_token_replaces_the_live_one() {
     let resp = conn.call("ping", None).await.expect("ping with new token");
     assert!(resp.error.is_none());
 
-    let rejected = connect(
-        &url,
-        &old_token,
-        &url,
-        &PinStore::load(&pins.path.join("known_hosts.json")),
-        &pins.path.join("known_hosts.json"),
-    )
-    .await;
-    assert!(
-        rejected.is_err(),
-        "old token must be rejected after rotation"
-    );
+    let mut stale = connect_with_retry(&url, &old_token, &pins).await;
+    let resp = stale.call("ping", None).await.expect("request completes");
+    let err = resp.error.expect("old token must be rejected");
+    assert_eq!(err.code, rcc_core::codes::AUTH_FAILED, "{err:?}");
     handle2.stop();
 }
 
@@ -201,7 +174,6 @@ async fn stop_without_clients_returns() {
     let port = free_port();
     let mut handle = start_agent(AgentConfig {
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
-        rest_listen: None,
         data_dir: dir.path.clone(),
     })
     .expect("start agent");

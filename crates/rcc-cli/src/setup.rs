@@ -78,30 +78,35 @@ pub fn resolve_connection(
         };
     let url = flag_url
         .or_else(|| profile.map(|p| p.url.clone()))
-        .unwrap_or_else(|| "wss://127.0.0.1:9381".to_string());
+        .unwrap_or_else(|| "https://127.0.0.1:9381".to_string());
     let token_file = flag_token_file.or_else(|| profile.map(|p| PathBuf::from(&p.token_file)));
     Ok(Resolved { url, token_file })
 }
 
 /// Accept `host:port`, bare `host` (default port appended), or a full
-/// `wss://host:port` URL; always returns a canonical `wss://` URL.
+/// `https://host:port` URL; always returns a canonical `https://` URL. A
+/// pre-MVP `wss://` URL is accepted and canonicalized to `https://` (same
+/// authority form — the MVP serves REST on the old WebSocket port).
 pub fn normalize_target(raw: &str, default_port: u16) -> Result<String, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("empty target".into());
     }
-    if let Some(rest) = raw.strip_prefix("wss://") {
+    if let Some(rest) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("wss://"))
+    {
         let host = rest.split('/').next().unwrap_or(rest);
         if host.is_empty() {
-            return Err("wss:// URL has no host".into());
+            return Err("URL has no host".into());
         }
-        return Ok(raw.trim_end_matches('/').to_string());
+        return Ok(format!("https://{host}"));
     }
-    if raw.starts_with("ws://") || raw.starts_with("http://") || raw.starts_with("https://") {
-        return Err("target must be wss:// (or a bare host[:port])".into());
+    if raw.starts_with("ws://") || raw.starts_with("http://") {
+        return Err("target must be https:// (or a bare host[:port])".into());
     }
     if raw.contains('/') {
-        return Err("target must be host[:port] or a wss:// URL".into());
+        return Err("target must be host[:port] or an https:// URL".into());
     }
     let host_port = if raw.contains(':') {
         let mut parts = raw.split(':');
@@ -112,14 +117,14 @@ pub fn normalize_target(raw: &str, default_port: u16) -> Result<String, String> 
             .parse::<u16>()
             .map_err(|e| format!("bad port: {e}"))?;
         if parts.next().is_some() || host.is_empty() {
-            return Err("bad host:port (IPv6: pass a full wss:// URL)".into());
+            return Err("bad host:port (IPv6: pass a full https:// URL)".into());
         }
         let _ = port;
         raw.to_string()
     } else {
         format!("{raw}:{default_port}")
     };
-    Ok(format!("wss://{host_port}"))
+    Ok(format!("https://{host_port}"))
 }
 
 /// Enumerate candidate addresses from `a.b.c.d/len` or a single IP.
@@ -179,7 +184,7 @@ pub async fn discover(
             let addr = std::net::SocketAddr::new(ip, port);
             match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
                 Ok(Ok(_)) => {
-                    let url = format!("wss://{ip}:{port}");
+                    let url = format!("https://{ip}:{port}");
                     match client::probe_agent(&url, timeout).await {
                         Ok(client::Probe::Agent { fingerprint }) => {
                             Some(Discovered { url, fingerprint })
@@ -452,19 +457,24 @@ mod tests {
     fn normalize_target_forms() {
         assert_eq!(
             normalize_target("192.168.40.121", 9381).unwrap(),
-            "wss://192.168.40.121:9381"
+            "https://192.168.40.121:9381"
         );
         assert_eq!(
             normalize_target("jobe:9381", 9381).unwrap(),
-            "wss://jobe:9381"
+            "https://jobe:9381"
         );
+        assert_eq!(
+            normalize_target("https://jobe:9381", 9381).unwrap(),
+            "https://jobe:9381"
+        );
+        assert_eq!(
+            normalize_target(" https://jobe:9381/ ", 9381).unwrap(),
+            "https://jobe:9381"
+        );
+        // Pre-MVP wss:// targets canonicalize to https://.
         assert_eq!(
             normalize_target("wss://jobe:9381", 9381).unwrap(),
-            "wss://jobe:9381"
-        );
-        assert_eq!(
-            normalize_target(" wss://jobe:9381/ ", 9381).unwrap(),
-            "wss://jobe:9381"
+            "https://jobe:9381"
         );
         assert!(normalize_target("http://jobe", 9381).is_err());
         assert!(normalize_target("", 9381).is_err());
@@ -505,18 +515,18 @@ mod tests {
 
         // No config: flags only.
         let r = resolve_connection(
-            Some("wss://a:1".into()),
+            Some("https://a:1".into()),
             Some(PathBuf::from("/t1")),
             None,
             &path,
         )
         .unwrap();
-        assert_eq!(r.url, "wss://a:1");
+        assert_eq!(r.url, "https://a:1");
         assert_eq!(r.token_file, Some(PathBuf::from("/t1")));
 
         // No config, no flags: built-in default, no token.
         let r = resolve_connection(None, None, None, &path).unwrap();
-        assert_eq!(r.url, "wss://127.0.0.1:9381");
+        assert_eq!(r.url, "https://127.0.0.1:9381");
         assert_eq!(r.token_file, None);
 
         // Save two profiles; default = jobe.
@@ -524,14 +534,14 @@ mod tests {
         config.profiles.insert(
             "jobe".into(),
             Profile {
-                url: "wss://jobe:9381".into(),
+                url: "https://jobe:9381".into(),
                 token_file: "/p/jobe.token".into(),
             },
         );
         config.profiles.insert(
             "win".into(),
             Profile {
-                url: "wss://win:9381".into(),
+                url: "https://win:9381".into(),
                 token_file: "/p/win.token".into(),
             },
         );
@@ -540,16 +550,16 @@ mod tests {
 
         // Default profile used when no flags.
         let r = resolve_connection(None, None, None, &path).unwrap();
-        assert_eq!(r.url, "wss://jobe:9381");
+        assert_eq!(r.url, "https://jobe:9381");
         assert_eq!(r.token_file, Some(PathBuf::from("/p/jobe.token")));
 
         // Named profile.
         let r = resolve_connection(None, None, Some("win".into()), &path).unwrap();
-        assert_eq!(r.url, "wss://win:9381");
+        assert_eq!(r.url, "https://win:9381");
 
         // Flags beat profile.
-        let r = resolve_connection(Some("wss://x:1".into()), None, None, &path).unwrap();
-        assert_eq!(r.url, "wss://x:1");
+        let r = resolve_connection(Some("https://x:1".into()), None, None, &path).unwrap();
+        assert_eq!(r.url, "https://x:1");
         assert_eq!(r.token_file, Some(PathBuf::from("/p/jobe.token")));
 
         // Unknown profile errors.
@@ -566,7 +576,7 @@ mod tests {
             SecretSource::Token("abcDEF123-_".into())
         );
         // Bundle JSON pasted inline.
-        let bundle = HandoffBundle::new("wss://h:1".into(), "tok".into(), "fp".into());
+        let bundle = HandoffBundle::new("https://h:1".into(), "tok".into(), "fp".into());
         assert_eq!(
             classify_secret(&bundle.to_json_pretty()).unwrap(),
             SecretSource::Bundle(bundle.clone())

@@ -2,6 +2,11 @@
 //! demand. This is the entry point the GUI app (`rcc-app`) hosts; the
 //! `rcc-agent` binary is a thin shell over the same functions.
 //!
+//! MVP surface (operator decisions 2027-01-01): **HTTPS REST only, on the
+//! single listen port** (default 9381) — the WebSocket transport is removed
+//! entirely and REST no longer rides a second port. The agent additionally
+//! serves MCP-over-HTTP at `POST /mcp` on the same listener.
+//!
 //! Toggle semantics (operator decision, 2026-12-31): **disable closes active
 //! sessions immediately** — `AgentHandle::stop()` shuts the listener down and
 //! aborts every live connection. Each start/stop transition is recorded in the
@@ -12,7 +17,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rcc_transport::server::{serve_with_hooks_until, ServeGuard, SessionHooks, TlsIdentity};
+use rcc_transport::server::{ServeGuard, TlsIdentity};
 
 use crate::audit::AuditLog;
 use crate::consent::SessionTracker;
@@ -21,11 +26,10 @@ use crate::rpc::Dispatcher;
 /// Configuration for one agent instance.
 pub struct AgentConfig {
     /// Address:port to bind (loopback by default; the GUI exposes an advanced
-    /// setting for a LAN bind later).
+    /// setting for a LAN bind later). Serves the HTTPS REST surface
+    /// (`GET /ping`, `GET /displays`, `POST /screenshot`, `POST /input`,
+    /// `POST /mcp`).
     pub listen: SocketAddr,
-    /// Optional REST surface (HTTPS, same token + cert): `GET /ping`,
-    /// `GET /displays`, `POST /screenshot`, `POST /input`. `None` disables it.
-    pub rest_listen: Option<SocketAddr>,
     /// Data directory for token + TLS identity + audit log.
     pub data_dir: PathBuf,
 }
@@ -34,7 +38,6 @@ pub struct AgentConfig {
 /// the handle stops the agent.
 pub struct AgentHandle {
     listen: SocketAddr,
-    rest_listen: Option<SocketAddr>,
     data_dir: PathBuf,
     token: Arc<String>,
     fingerprint: String,
@@ -103,26 +106,6 @@ pub fn start_agent(config: AgentConfig) -> Result<AgentHandle, String> {
     std_listener
         .set_nonblocking(true)
         .map_err(|e| format!("bind {listen}: {e}"))?;
-    // REST surface (optional): bind eagerly too, but a conflict here only
-    // costs the REST endpoints — the WebSocket listener stays up.
-    let rest_listener = match config.rest_listen {
-        Some(rest_addr) => match std::net::TcpListener::bind(rest_addr) {
-            Ok(l) => {
-                if let Err(e) = l.set_nonblocking(true) {
-                    return Err(format!("bind {rest_addr}: {e}"));
-                }
-                Some((l, rest_addr))
-            }
-            Err(e) => {
-                eprintln!(
-                    "rcc-agent: WARNING: REST listener bind {rest_addr} failed: {e} — \
-                     continuing without the REST surface"
-                );
-                None
-            }
-        },
-        None => None,
-    };
     let token_for_serve = Arc::clone(&token);
     let tracker_for_hooks = Arc::clone(&tracker);
     let audit_path = audit.path().to_path_buf();
@@ -130,7 +113,6 @@ pub fn start_agent(config: AgentConfig) -> Result<AgentHandle, String> {
     let fingerprint_for_serve = fingerprint.clone();
     let guard_for_serve = Arc::clone(&guard);
     let dispatcher_for_serve = Arc::clone(&dispatcher);
-    let rest_for_serve = rest_listener;
     let server_thread = std::thread::Builder::new()
         .name("rcc-agent-server".to_string())
         .spawn(move || {
@@ -139,73 +121,37 @@ pub fn start_agent(config: AgentConfig) -> Result<AgentHandle, String> {
                 .build()
                 .expect("tokio runtime");
             runtime.block_on(async move {
-                let listener =
-                    match tokio::net::TcpListener::from_std(std_listener) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            eprintln!("rcc-agent: listener setup failed: {e}");
-                            return;
-                        }
-                    };
+                let listener = match tokio::net::TcpListener::from_std(std_listener) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("rcc-agent: listener setup failed: {e}");
+                        return;
+                    }
+                };
                 eprintln!(
-                    "rcc-agent {} listening on wss://{listen}/ (protocol {}); token at {}; audit log at {}; TLS cert fingerprint {}",
+                    "rcc-agent {} listening on https://{listen}/ (protocol {}; REST: GET /ping, GET /displays, POST /screenshot, POST /input, POST /mcp); token at {}; audit log at {}; TLS cert fingerprint {}",
                     env!("CARGO_PKG_VERSION"),
                     rcc_core::PROTOCOL_VERSION,
                     dir_for_serve.join("token").display(),
                     audit_path.display(),
                     fingerprint_for_serve,
                 );
-                // REST surface: same token, same cert (one fingerprint for
-                // both), same dispatcher (audit + consent) — served
-                // concurrently with the WebSocket frame loop.
-                if let Some((std_rest, rest_addr)) = rest_for_serve {
-                    match tokio::net::TcpListener::from_std(std_rest) {
-                        Ok(rest_listener) => match identity.tls_acceptor() {
-                            Ok(acceptor) => {
-                                let shutdown = guard_for_serve.subscribe();
-                                tokio::spawn(crate::rest::serve_rest(
-                                    rest_listener,
-                                    acceptor,
-                                    Arc::clone(&token_for_serve),
-                                    (*dispatcher_for_serve).clone(),
-                                    Arc::clone(&tracker_for_hooks),
-                                    shutdown,
-                                ));
-                                eprintln!("rcc-agent: REST surface on https://{rest_addr}/ (GET /ping, GET /displays, POST /screenshot, POST /input)");
-                            }
-                            Err(e) => {
-                                eprintln!("rcc-agent: WARNING: REST TLS setup failed: {e}");
-                            }
-                        },
-                        Err(e) => {
-                            eprintln!("rcc-agent: WARNING: REST listener setup failed: {e}");
+                match identity.tls_acceptor() {
+                    Ok(acceptor) => {
+                        if let Err(e) = crate::rest::serve_rest(
+                            listener,
+                            acceptor,
+                            Arc::clone(&token_for_serve),
+                            (*dispatcher_for_serve).clone(),
+                            Arc::clone(&tracker_for_hooks),
+                            guard_for_serve,
+                        )
+                        .await
+                        {
+                            eprintln!("rcc-agent: server loop ended: {e}");
                         }
                     }
-                }
-                let hooks = SessionHooks {
-                    on_connect: {
-                        let tracker = Arc::clone(&tracker_for_hooks);
-                        Arc::new(move || tracker.session_started())
-                    },
-                    on_disconnect: {
-                        let tracker = Arc::clone(&tracker_for_hooks);
-                        Arc::new(move || tracker.session_ended())
-                    },
-                };
-                if let Err(e) = serve_with_hooks_until(
-                    listener,
-                    &identity,
-                    &token_for_serve,
-                    move |req| {
-                        let dispatcher = Arc::clone(&dispatcher);
-                        async move { dispatcher.dispatch(req).await }
-                    },
-                    Some(hooks),
-                    &guard_for_serve,
-                )
-                .await
-                {
-                    eprintln!("rcc-agent: server loop ended: {e}");
+                    Err(e) => eprintln!("rcc-agent: TLS setup failed: {e}"),
                 }
             });
         })
@@ -215,7 +161,6 @@ pub fn start_agent(config: AgentConfig) -> Result<AgentHandle, String> {
 
     Ok(AgentHandle {
         listen,
-        rest_listen: config.rest_listen,
         data_dir: dir,
         token,
         fingerprint,
@@ -262,8 +207,8 @@ impl AgentHandle {
         !self.stopped
     }
 
-    /// `wss://` URL for this agent; wildcard binds are replaced with the
-    /// machine hostname so the URL is usable as-is (same rule as
+    /// `https://` URL of the REST surface; wildcard binds are replaced with
+    /// the machine hostname so the URL is usable as-is (same rule as
     /// `rcc-agent handoff`).
     pub fn url(&self) -> String {
         let shown = match self.listen.to_string().split_once(':') {
@@ -272,34 +217,20 @@ impl AgentHandle {
             }
             _ => self.listen.to_string(),
         };
-        format!("wss://{shown}")
-    }
-
-    /// `https://` URL of the REST surface, when enabled (same hostname rule
-    /// as `url()`; the same certificate serves both, so one fingerprint pins
-    /// both surfaces).
-    pub fn rest_url(&self) -> Option<String> {
-        self.rest_listen.map(|addr| {
-            let shown = match addr.to_string().split_once(':') {
-                Some(("0.0.0.0", port)) | Some(("::", port)) => {
-                    format!("{}:{port}", local_hostname())
-                }
-                _ => addr.to_string(),
-            };
-            format!("https://{shown}")
-        })
+        format!("https://{shown}")
     }
 
     /// Handoff bundle for the current token/URL/cert fingerprint (the GUI's
     /// "Export bundle" writes this 0600 via `rcc_transport::write_private`).
     pub fn handoff_bundle(&self) -> rcc_transport::HandoffBundle {
-        let mut bundle = rcc_transport::HandoffBundle::new(
+        // MVP: the only surface is REST, so `url` IS the REST URL. The
+        // optional `rest_url` field stays unset (kept in the type only so
+        // bundles written before the MVP still parse).
+        rcc_transport::HandoffBundle::new(
             self.url(),
             self.token.to_string(),
             self.fingerprint.clone(),
-        );
-        bundle.rest_url = self.rest_url();
-        bundle
+        )
     }
 
     /// Stop the agent: no new connections, active sessions closed
@@ -397,7 +328,6 @@ mod tests {
         let port = free_port();
         let mut handle = start_agent(AgentConfig {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
-            rest_listen: None,
             data_dir: dir.clone(),
         })
         .expect("start agent");
@@ -425,11 +355,10 @@ mod tests {
         let port = free_port();
         let mut handle = start_agent(AgentConfig {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
-            rest_listen: None,
             data_dir: dir.clone(),
         })
         .expect("start agent");
-        assert_eq!(handle.url(), format!("wss://127.0.0.1:{port}"));
+        assert_eq!(handle.url(), format!("https://127.0.0.1:{port}"));
         let bundle = handle.handoff_bundle();
         assert_eq!(bundle.url, handle.url());
         assert_eq!(bundle.token, handle.token());
@@ -468,7 +397,6 @@ mod tests {
         let dir = temp_dir("bindfail");
         let err = start_agent(AgentConfig {
             listen: format!("127.0.0.1:{port}").parse().unwrap(),
-            rest_listen: None,
             data_dir: dir.clone(),
         })
         .err()

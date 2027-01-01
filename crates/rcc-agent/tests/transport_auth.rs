@@ -1,13 +1,18 @@
-//! Transport + auth integration test (no X server needed): correct token is
-//! accepted, wrong token is rejected at the WebSocket upgrade, unknown methods
-//! get METHOD_NOT_FOUND.
+//! REST transport + auth integration test (no X server needed): correct token
+//! is accepted, wrong token is rejected with 401/AUTH_FAILED on every request,
+//! unknown methods are refused, TOFU pinning works, and the discovery probe
+//! identifies an rcc-agent by its unauthenticated-ping 401.
 
 use std::time::Duration;
 
-use rcc_core::{codes, methods, Response};
-use rcc_transport::client;
-use rcc_transport::server::{serve, serve_with_hooks, TlsIdentity};
+use rcc_agent::rest::serve_rest;
+use rcc_core::codes;
+use rcc_transport::client::{self, connect, Connection};
+use rcc_transport::server::{ServeGuard, TlsIdentity};
 use rcc_transport::PinStore;
+
+use rcc_agent::consent::SessionTracker;
+use rcc_agent::rpc::Dispatcher;
 
 async fn spawn_agent() -> (u16, String, tempdir::TempDir) {
     let dir = tempdir::TempDir::new();
@@ -15,17 +20,17 @@ async fn spawn_agent() -> (u16, String, tempdir::TempDir) {
     let token = rcc_transport::load_or_generate_token(&dir.path.join("token")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let token_for_serve = token.clone();
+    let token_for_serve = std::sync::Arc::new(token.clone());
+    let guard = ServeGuard::new();
     tokio::spawn(async move {
-        let _ = serve(listener, &identity, &token_for_serve, |req| async move {
-            match req.method.as_str() {
-                methods::PING => Response::ok(
-                    req.id,
-                    serde_json::json!({ "version": rcc_core::PROTOCOL_VERSION, "agent": "test" }),
-                ),
-                _ => Response::err(req.id, codes::METHOD_NOT_FOUND, "nope"),
-            }
-        })
+        let _ = serve_rest(
+            listener,
+            identity.tls_acceptor().unwrap(),
+            token_for_serve,
+            Dispatcher::new(None),
+            SessionTracker::new(),
+            guard,
+        )
         .await;
     });
     // Give the accept loop a moment.
@@ -70,11 +75,11 @@ pub mod tempdir {
     }
 }
 
-async fn connect_with_token(port: u16, token: &str) -> Result<(), String> {
+async fn connect_with_token(port: u16, token: &str) -> Result<Connection, String> {
     let dir = tempdir::TempDir::new();
     let store = PinStore::default();
-    let url = format!("wss://127.0.0.1:{port}");
-    let outcome = client::connect(
+    let url = format!("https://127.0.0.1:{port}");
+    let outcome = connect(
         &url,
         token,
         "test-host",
@@ -83,46 +88,50 @@ async fn connect_with_token(port: u16, token: &str) -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
-    let mut conn = outcome.connection;
-    let resp = conn
-        .call(methods::PING, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    assert!(resp.error.is_none());
-    assert_eq!(resp.result.unwrap()["agent"], "test");
-    Ok(())
+    Ok(outcome.connection)
 }
 
 #[tokio::test]
 async fn correct_token_is_accepted() {
     let (port, token, dir) = spawn_agent().await;
-    connect_with_token(port, &token).await.unwrap();
+    let mut conn = connect_with_token(port, &token).await.unwrap();
+    let resp = conn
+        .call("ping", None)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    assert!(resp.error.is_none());
+    assert_eq!(resp.result.unwrap()["agent"], "rcc-agent");
     drop(dir);
 }
 
 #[tokio::test]
-async fn wrong_token_is_rejected_before_any_rpc() {
+async fn wrong_token_is_rejected_with_auth_failed_on_every_request() {
     let (port, _token, _dir) = spawn_agent().await;
-    let err = connect_with_token(port, "wrong-token").await.unwrap_err();
-    assert!(err.contains("token"), "unexpected error: {err}");
+    let mut conn = connect_with_token(port, "wrong-token").await.unwrap();
+    // REST auth is per-request: the TLS handshake succeeds, the request
+    // itself is rejected 401 before any processing.
+    for _ in 0..2 {
+        let resp = conn.call("ping", None).await.unwrap();
+        let err = resp.error.expect("wrong token must be rejected");
+        assert_eq!(err.code, codes::AUTH_FAILED, "{err:?}");
+    }
 }
 
 #[tokio::test]
-async fn unknown_method_gets_method_not_found() {
+async fn unknown_method_is_refused_client_side() {
     let (port, token, _dir) = spawn_agent().await;
-    let dir = tempdir::TempDir::new();
-    let outcome = client::connect(
-        &format!("wss://127.0.0.1:{port}"),
-        &token,
-        "test-host",
-        &PinStore::default(),
-        &dir.path.join("pins.json"),
-    )
-    .await
-    .unwrap();
-    let mut conn = outcome.connection;
-    let resp = conn.call("bogus_method", None).await.unwrap();
-    assert_eq!(resp.error.unwrap().code, codes::METHOD_NOT_FOUND);
+    let mut conn = connect_with_token(port, &token).await.unwrap();
+    // The REST surface has four endpoints; a method with no endpoint is
+    // refused before anything is sent.
+    let err = conn
+        .call("bogus_method", None)
+        .await
+        .expect_err("unknown method must not round-trip");
+    assert!(
+        err.to_string().contains("no REST endpoint"),
+        "unexpected: {err}"
+    );
 }
 
 #[tokio::test]
@@ -131,8 +140,8 @@ async fn pin_mismatch_is_refused_on_second_connect() {
     let dir = tempdir::TempDir::new();
     let pins = dir.path.join("pins.json");
     // First connect learns the pin.
-    let outcome = client::connect(
-        &format!("wss://127.0.0.1:{port}"),
+    let outcome = connect(
+        &format!("https://127.0.0.1:{port}"),
         &token,
         "test-host",
         &PinStore::default(),
@@ -143,8 +152,8 @@ async fn pin_mismatch_is_refused_on_second_connect() {
     assert!(outcome.newly_pinned.is_some());
     // Second connect succeeds against the same cert.
     let store = PinStore::load(&pins);
-    let outcome2 = client::connect(
-        &format!("wss://127.0.0.1:{port}"),
+    let outcome2 = connect(
+        &format!("https://127.0.0.1:{port}"),
         &token,
         "test-host",
         &store,
@@ -159,8 +168,8 @@ async fn pin_mismatch_is_refused_on_second_connect() {
         "test-host",
         "0000000000000000000000000000000000000000000000000000000000000000",
     );
-    let outcome = client::connect(
-        &format!("wss://127.0.0.1:{port}"),
+    let outcome = connect(
+        &format!("https://127.0.0.1:{port}"),
         &token,
         "test-host",
         &bad,
@@ -209,81 +218,16 @@ async fn plaintext_probe_is_classified_and_server_survives() {
     let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
     drop(s);
     // The accept loop survived the probe: a real TLS client still connects.
-    connect_with_token(port, &token).await.unwrap();
-}
-
-/// Session hooks (M3 consent tracking): on_connect fires after auth passes,
-/// on_disconnect when the connection ends; auth failures fire neither.
-#[tokio::test]
-async fn session_hooks_fire_on_connect_and_disconnect() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let dir = tempdir::TempDir::new();
-    let identity = TlsIdentity::load_or_generate(&dir.path).unwrap();
-    let token = rcc_transport::load_or_generate_token(&dir.path.join("token")).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let connects = Arc::new(AtomicUsize::new(0));
-    let disconnects = Arc::new(AtomicUsize::new(0));
-    let hooks = rcc_transport::server::SessionHooks {
-        on_connect: {
-            let c = Arc::clone(&connects);
-            Arc::new(move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            })
-        },
-        on_disconnect: {
-            let d = Arc::clone(&disconnects);
-            Arc::new(move || {
-                d.fetch_add(1, Ordering::SeqCst);
-            })
-        },
-    };
-    let token_for_serve = token.clone();
-    tokio::spawn(async move {
-        let _ = serve_with_hooks(
-            listener,
-            &identity,
-            &token_for_serve,
-            |req| async move { Response::ok(req.id, serde_json::json!({})) },
-            Some(hooks),
-        )
-        .await;
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Auth failure: no hook fires.
-    let _ = connect_with_token(port, "wrong-token").await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(connects.load(Ordering::SeqCst), 0);
-    assert_eq!(disconnects.load(Ordering::SeqCst), 0);
-
-    // Successful session: connect fires immediately, disconnect on close.
-    let dir2 = tempdir::TempDir::new();
-    let mut outcome = client::connect(
-        &format!("wss://127.0.0.1:{port}"),
-        &token,
-        "test-host",
-        &PinStore::default(),
-        &dir2.path.join("pins.json"),
-    )
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(connects.load(Ordering::SeqCst), 1);
-    assert_eq!(disconnects.load(Ordering::SeqCst), 0);
-    outcome.connection.close().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(disconnects.load(Ordering::SeqCst), 1);
+    let mut conn = connect_with_token(port, &token).await.unwrap();
+    let resp = conn.call("ping", None).await.unwrap();
+    assert!(resp.error.is_none());
 }
 
 #[tokio::test]
 async fn probe_identifies_agent_and_reports_fingerprint() {
     let (port, _token, dir) = spawn_agent().await;
-    let identity = rcc_transport::server::TlsIdentity::load_or_generate(&dir.path).unwrap();
-    let probe = client::probe_agent(&format!("wss://127.0.0.1:{port}"), Duration::from_secs(3))
+    let identity = TlsIdentity::load_or_generate(&dir.path).unwrap();
+    let probe = client::probe_agent(&format!("https://127.0.0.1:{port}"), Duration::from_secs(3))
         .await
         .unwrap();
     assert_eq!(
@@ -308,13 +252,13 @@ async fn probe_classifies_non_agents_as_not_agent() {
         }
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let probe = client::probe_agent(&format!("wss://127.0.0.1:{port}"), Duration::from_secs(3))
+    let probe = client::probe_agent(&format!("https://127.0.0.1:{port}"), Duration::from_secs(3))
         .await
         .unwrap();
     assert_eq!(probe, client::Probe::NotAgent);
 
     // A closed port (nothing listening).
-    let probe = client::probe_agent("wss://127.0.0.1:1", Duration::from_millis(400))
+    let probe = client::probe_agent("https://127.0.0.1:1", Duration::from_millis(400))
         .await
         .unwrap();
     assert_eq!(probe, client::Probe::NotAgent);
