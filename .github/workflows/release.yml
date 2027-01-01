@@ -111,12 +111,13 @@ jobs:
             rcc_*.deb
             RCC-*-x86_64.AppImage
           body: |
-            RCC v0.1.8 — Linux glibc compatibility fix.
+            RCC v0.1.9 — Super key support + GUI button polish.
 
-            What changed since v0.1.7:
+            What changed since v0.1.8:
 
-            - **Linux binaries rebuilt against an older glibc base** — the Linux build now runs inside an ubuntu:20.04 (glibc 2.31) container instead of the GitHub runner's brand-new glibc. The v0.1.7 Linux build required GLIBC_2.43 and failed at launch on older distros (`version 'GLIBC_2.43' not found`); v0.1.8 launches anywhere with glibc ≥ 2.31 (Ubuntu 20.04+, Debian 11+, Mint 20+). Minimum glibc: **2.31**.
-            - No code changes on top of v0.1.7 (GUI redesign, rcc-cli removed, REST + MCP-over-HTTP on port 9381).
+            - **`key` op can press the Super key directly** — `super_l` and `super_r` are now accepted key names on every platform (X11 keysyms, Windows VK_LWIN/VK_RWIN, macOS Command keycodes), so an agent can express a bare Super press/tap without going through the `modifiers` list.
+            - **GUI polish** — the "Copy prompt for your AI agent" button is now centered at half the window width instead of spanning the full window, so it reads as a button.
+            - No protocol/auth changes (REST + MCP-over-HTTP on port 9381, per-request Bearer token).
 
             Assets:
 
