@@ -2488,18 +2488,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rcc-cli"
-version = "0.1.7"
-dependencies = [
- "clap",
- "rcc-core",
- "rcc-transport",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "rcc-core"
 version = "0.1.7"
 dependencies = [

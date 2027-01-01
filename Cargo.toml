@@ -4,7 +4,6 @@ members = [
     "crates/rcc-core",
     "crates/rcc-transport",
     "crates/rcc-agent",
-    "crates/rcc-cli",
     "crates/rcc-app",
 ]
 

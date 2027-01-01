@@ -1,6 +1,6 @@
 # RCC Zero-Install Connecting (MVP)
 
-Status: canonical design for connecting to an RCC agent **with nothing to download, find, or install on the connecting machine**. Operator requirement (2026-12-31): the user hands any general coding agent (Claude Code, Codex, Hermes Agent, AntiGravity, …) the information package below, and that agent bootstraps its own client on the spot using only the runtime it already has (bash/python/node). `rcc-cli` remains an optional convenience, never a requirement.
+Status: canonical design for connecting to an RCC agent **with nothing to download, find, or install on the connecting machine**. Operator requirement (2026-12-31): the user hands any general coding agent (Claude Code, Codex, Hermes Agent, AntiGravity, …) the information package below, and that agent bootstraps its own client on the spot using only the runtime it already has (bash/python/node). RCC ships no client CLI at all (rcc-cli was removed 2027-01-01) — connecting is always zero-install.
 
 **2027-01-01 (MVP): REST is the only protocol.** The agent serves the four-endpoint HTTPS REST surface on port 9381 (`GET /ping`, `GET /displays`, `POST /screenshot`, `POST /input`, plus MCP-over-HTTP at `POST /mcp` — see `protocol/PROTOCOL.md`). The pre-MVP WebSocket JSON-RPC transport was removed entirely; any runtime that can make a TLS HTTP request can drive the machine.
 
@@ -23,7 +23,7 @@ The wire protocol is deliberately boring — it is implementable with a standard
 - **Auth:** the pairing token rides **every request** as `Authorization: Bearer <token>`. Wrong/missing token → HTTP 401 before anything is processed; `GET /ping` is the explicit verification step.
 - **Endpoints:** `GET /ping`, `GET /displays`, `POST /screenshot` (JPEG, base64; `{"display":"all"}` for every screen), `POST /input` (one operation or an ordered batch of the seven mouse/keyboard operations) — see `protocol/PROTOCOL.md` for exact shapes.
 
-Nothing requires the `rcc-cli` crate or any RCC code on the connecting side. A client is roughly:
+Nothing requires any RCC code on the connecting side. A client is roughly:
 
 - **Python 3 (stdlib only):** `ssl` + `http.client` (fingerprint pin via `getpeercert(binary_form=True)` + `hashlib`). A complete working reference lives at `protocol/zero-install-client.py` in this repo — an agent can fetch it, or write its own from the endpoint table.
 - **Node.js:** the `https` module with `rejectUnauthorized: false` plus a `secureConnect`-time fingerprint check.
@@ -40,7 +40,7 @@ Rule of thumb: any agent that can write a ~50-line script can connect. If a futu
 
 ## 4. The pairing prompt
 
-`crates/rcc-app`'s "Copy prompt for your AI agent" button produces the operator-facing embodiment of this design: real endpoint (LAN IP preferred), real token, real fingerprint, the compact endpoint + operation table inline, an explicit "nothing to install" instruction, the stop-on-mismatch fingerprint check, and `rcc-cli`/MCP mentioned only as optional conveniences.
+`crates/rcc-app`'s "Copy prompt for your AI agent" button produces the operator-facing embodiment of this design: real endpoint (LAN IP preferred), real token, the compact endpoint + operation table inline, and an explicit "nothing to install" instruction.
 
 ## 5. Validation
 

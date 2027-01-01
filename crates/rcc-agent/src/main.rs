@@ -165,12 +165,8 @@ fn run_handoff(
     println!("Prompt to paste into your AI agent's chat:");
     println!("  {}", rcc_transport::connect_prompt(&url, token));
     println!();
-    println!("Or pair rcc-cli:  rcc-cli setup --url {url}   # paste the token when asked");
-    if wrote_bundle {
-        println!("  rcc-cli setup --bundle <this bundle file>   # imports url + token");
-    } else {
+    if !wrote_bundle {
         println!("  rcc-agent handoff --out bundle.json         # write a bundle to copy instead");
     }
-    println!("  then verify:  rcc-cli --url {url} ping");
     Ok(())
 }

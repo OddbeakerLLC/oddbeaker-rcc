@@ -2,7 +2,7 @@
 
 Two ways to produce release binaries. Both produce the same artifacts: one
 `rcc-<target>.zip` per target containing `rcc-agent` (+ `rcc-agent.exe` on
-Windows), `rcc-cli`, and `rcc-app` (+ `rcc-app.exe` on Windows). The Windows
+Windows) and `rcc-app` (+ `rcc-app.exe` on Windows). The Windows
 release job additionally builds the per-user Inno Setup installer
 (`RCC-<version>-x64-setup.exe`, from `packaging/windows/rcc.iss`); the Linux
 release job additionally builds the `.deb` (`scripts/build-deb.sh`) and the

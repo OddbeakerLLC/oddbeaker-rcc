@@ -1,5 +1,5 @@
 //! rcc-transport — TLS + token-auth plumbing shared by rcc-agent (server side)
-//! and rcc-cli (client side).
+//! and REST/MCP clients (controller side).
 //!
 //! The MVP wire surface is **HTTPS REST** (one request per connection; see
 //! protocol/PROTOCOL.md): the pairing token is presented as an
@@ -163,7 +163,8 @@ pub fn default_client_config_path() -> Option<PathBuf> {
 }
 
 /// Handoff bundle: everything a consumer needs to pair with an agent, produced
-/// by `rcc-agent handoff` and consumed by `rcc-cli setup --bundle`. The token
+/// by `rcc-agent handoff` and consumed by connecting clients (`--bundle`-style
+/// importers). The token
 /// is an ephemeral pairing secret; bundles are written 0600 and are meant to be
 /// handed over out-of-band, not stored long-term.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

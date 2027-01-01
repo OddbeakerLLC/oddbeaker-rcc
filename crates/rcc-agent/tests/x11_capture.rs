@@ -106,7 +106,7 @@ async fn unknown_display_is_rejected() {
     assert_eq!(err.code, rcc_core::codes::UNKNOWN_DISPLAY);
 }
 
-/// Minimal standard-base64 decoder (mirrors rcc-cli's; avoids a test-only dep).
+/// Minimal standard-base64 decoder (avoids a test-only dep).
 fn base64_decode(s: &str) -> Vec<u8> {
     fn val(c: u8) -> u32 {
         match c {

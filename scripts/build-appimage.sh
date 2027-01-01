@@ -2,8 +2,8 @@
 # Build the RCC AppImage (G4 Linux packaging) — the GitHub-Releases-friendly
 # Linux artifact per the operator-approved installer/GUI plan.
 #
-# Assembles an AppDir (AppRun -> rcc-app, desktop file, hicolor icons, all
-# three binaries) and runs appimagetool. appimagetool is not packaged by most
+# Assembles an AppDir (AppRun -> rcc-app, desktop file, hicolor icons, the
+# app + agent binaries) and runs appimagetool. appimagetool is not packaged by most
 # distros; the script uses $APPIMAGETOOL if set, else downloads the official
 # continuous-build AppImage into /tmp (self-contained tool run, no install)
 # and executes it with --appimage-extract-and-run so no FUSE is needed.
@@ -32,7 +32,6 @@ install -d "$appdir/usr/bin" \
 
 install -m 755 "$bin_dir/rcc-app"   "$appdir/usr/bin/"
 install -m 755 "$bin_dir/rcc-agent" "$appdir/usr/bin/"
-install -m 755 "$bin_dir/rcc-cli"   "$appdir/usr/bin/"
 ln -s usr/bin/rcc-app "$appdir/AppRun"
 
 # AppImage desktop file: relative Exec (the AppRun dir is on PATH inside the

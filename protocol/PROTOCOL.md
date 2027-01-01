@@ -68,16 +68,14 @@ Error `data`, when present, is a JSON object with human-readable detail.
 
 Every authenticated input/screenshot call is appended to the local audit log (`<data-dir>/audit.log`, `0600`) before the response returns — UTC timestamp, method, coarse params, outcome; `type_text` content is never logged (length only). Each REST request counts as a consent-indicator session for its duration: the on-screen red banner (per screen) and the red tray icon are shown while an agent is actively controlling the machine, exactly as for any other client.
 
-## MCP (two surfaces, one tool table)
+## MCP-over-HTTP (served by the agent)
 
 - **MCP-over-HTTP (served by the agent, MVP decision 2027-01-01):** `POST /mcp` accepts one MCP JSON-RPC message (`initialize`, `tools/list`, `tools/call`, `ping`; notifications → `202`) with the same Bearer token, and answers with the MCP response as a JSON body. `tools/call` runs through the same dispatcher as the REST endpoints (same audit log, same consent tracking); `screenshot` returns an MCP image content block (`image/jpeg`, base64); tool failures are results with `isError: true`. SSE streaming is out of MVP scope (`GET /mcp` → 405).
-- **MCP-over-stdio (controller side):** `rcc-cli mcp` runs the same tool table over the MCP stdio transport for frameworks that prefer a subprocess; it connects to the agent as a normal REST client (`--url`/`--token-file`/`--profile`, TOFU pin).
-
-Both surfaces share one implementation (`rcc_core::mcp`) — the adapter is a thin layer over the same operations, never a second control protocol.
+The MCP tool table is implemented once (`rcc_core::mcp`) and served by the agent's dispatcher — the same audit log and consent tracking apply, and it is never a second control protocol.
 
 ## Zero-install clients
 
-No client program is required on the connecting machine: the protocol is plain TLS + HTTP + JSON and is implementable with a standard library alone (manual SHA-256 fingerprint pin instead of CA verification, `Authorization: Bearer <token>` on every request). See `docs/ZERO-INSTALL.md` for the information package and security posture, and `protocol/zero-install-client.py` for a complete Python 3 stdlib reference client. `rcc-cli` is an optional convenience, never a requirement.
+No client program is required on the connecting machine: the protocol is plain TLS + HTTP + JSON and is implementable with a standard library alone (manual SHA-256 fingerprint pin instead of CA verification, `Authorization: Bearer <token>` on every request). See `docs/ZERO-INSTALL.md` for the information package and security posture, and `protocol/zero-install-client.py` for a complete Python 3 stdlib reference client.
 
 ## Versioning
 

@@ -1,8 +1,7 @@
-//! Minimal MCP (Model Context Protocol) core shared by both MCP surfaces:
-//! the `rcc-cli mcp` stdio bridge (controller side) and the agent's
+//! Minimal MCP (Model Context Protocol) core shared by the agent's
 //! MCP-over-HTTP endpoint (`POST /mcp`, MVP decision 2027-01-01 — the agent
-//! itself serves MCP so MCP-native agents get native tools without running
-//! `rcc-cli`).
+//! itself serves MCP so MCP-native agents get native tools without any
+//! client-side install).
 //!
 //! This module is pure protocol logic: tool table, message handling, and
 //! tool-result shaping. It never touches a connection — the caller executes

@@ -2,7 +2,7 @@
 # Build the RCC .deb (Debian/Ubuntu) — G4 Linux packaging.
 #
 # Per the operator-approved installer/GUI plan: the deb installs the desktop
-# app (rcc-app), the headless agent (rcc-agent) and the CLI (rcc-cli) to
+# app (rcc-app) and the headless agent (rcc-agent) to
 # /usr/bin, a menu entry, hicolor icons, and a system-wide XDG autostart entry
 # (/etc/xdg/autostart/rcc.desktop — autostart ON is the operator default; the
 # app's "Launch at login" toggle overrides it per user via ~/.config/autostart).
@@ -36,7 +36,6 @@ install -d "$stage/DEBIAN" \
 
 install -m 755 "$bin_dir/rcc-app"   "$stage/usr/bin/"
 install -m 755 "$bin_dir/rcc-agent" "$stage/usr/bin/"
-install -m 755 "$bin_dir/rcc-cli"   "$stage/usr/bin/"
 install -m 644 packaging/linux/rcc.desktop "$stage/usr/share/applications/rcc.desktop"
 install -m 644 packaging/linux/rcc-32.png "$stage/usr/share/icons/hicolor/32x32/apps/rcc.png"
 install -m 644 packaging/linux/rcc-48.png "$stage/usr/share/icons/hicolor/48x48/apps/rcc.png"
@@ -59,8 +58,7 @@ Description: Remote Computer Control — let an AI agent control this computer
  session is active and a local audit log of every action.
  .
  This package installs the desktop app (rcc-app, GUI + tray over the
- in-process agent), the headless agent (rcc-agent) and the reference
- client CLI (rcc-cli).
+ in-process agent) and the headless agent (rcc-agent).
 EOF
 
 mkdir -p "$out_dir"

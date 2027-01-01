@@ -18,8 +18,8 @@
 //!   array of those, run in order) → the op's result
 //! - `POST /mcp`      — one MCP (Model Context Protocol) JSON-RPC message →
 //!   its MCP response (MVP decision: the agent serves MCP-over-HTTP itself,
-//!   so MCP-native agents get native tools without running `rcc-cli mcp`;
-//!   same tool table as the stdio bridge, shared via `rcc_core::mcp`)
+//!   so MCP-native agents get native tools with no client-side install;
+//!   shared protocol core in `rcc_core::mcp`)
 //!
 //! Success is HTTP 200 with the JSON-RPC `result` value; failures are HTTP
 //! 4xx/5xx with `{"error":{"code":<JSON-RPC code>,"message":"…"}}`. One

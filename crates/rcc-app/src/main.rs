@@ -496,7 +496,7 @@ impl eframe::App for RccApp {
         // Window layout per the operator spec (2027-01-01): heading + mode
         // radios, rule, one large copy-prompt button, rule, listening status
         // (with the IP:port), and a compact About block pinned to the bottom.
-        // No rcc-cli instructions, no token panel, no accordions in the
+        // No CLI instructions, no token panel, no accordions in the
         // window — that machinery lives in the tray and the CLI tools.
         ui.add_space(4.0);
         ui.heading("Select your mode for allowing control of this computer.");

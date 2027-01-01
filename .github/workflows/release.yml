@@ -34,7 +34,7 @@ jobs:
       - name: package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path target/${{ matrix.target }}/release/rcc-agent.exe,target/${{ matrix.target }}/release/rcc-cli.exe,target/${{ matrix.target }}/release/rcc-app.exe -DestinationPath rcc-${{ matrix.target }}.zip
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/rcc-agent.exe,target/${{ matrix.target }}/release/rcc-app.exe -DestinationPath rcc-${{ matrix.target }}.zip
       - name: build installer (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -50,7 +50,7 @@ jobs:
         # (The previous `cd target/.../release && zip ../../...` wrote the zip
         # into target/ instead of the repo root, so upload-artifact found no
         # files and the Linux leg failed — the v0.1.1 release failure.)
-        run: zip -j rcc-${{ matrix.target }}.zip target/${{ matrix.target }}/release/rcc-agent target/${{ matrix.target }}/release/rcc-cli
+        run: zip -j rcc-${{ matrix.target }}.zip target/${{ matrix.target }}/release/rcc-agent target/${{ matrix.target }}/release/rcc-app
       - name: build deb (linux)
         if: runner.os == 'Linux'
         run: BIN_DIR=target/${{ matrix.target }}/release bash scripts/build-deb.sh .
@@ -100,26 +100,27 @@ jobs:
             rcc_*.deb
             RCC-*-x86_64.AppImage
           body: |
-            RCC v0.1.5 — REST-only zero-install release.
+            RCC v0.1.7 — GUI redesign; rcc-cli removed.
 
-            What changed in v0.1.5 (REST-only MVP):
+            What changed since v0.1.5:
 
-            - **WebSocket transport removed.** HTTPS REST is now the only network surface.
-            - **MCP-over-HTTP served by the agent** at `POST /mcp` (initialize / tools/list / tools/call) on the same port as the four REST endpoints; `rcc-cli mcp` remains the stdio bridge.
+            - **Connect prompt simplified** to one plain sentence (URL + token) — copy it from the GUI's "Copy prompt for your AI agent" button or `rcc-agent handoff`.
+            - **Main window redesigned**: mode selection ("Select your mode for allowing control of this computer." — Off / Local / Remote), one large "Copy prompt for your AI agent" button, and a trimmed About block. Token copy / regenerate / export, launch-at-login and the enable/disable toggle moved to the system tray.
+            - **rcc-cli removed entirely** — agents connect over HTTPS REST and MCP-over-HTTP on port 9381; no client CLI ships anymore.
+            - **MCP-over-HTTP served by the agent** at `POST /mcp` (initialize / tools/list / tools/call) on the same port as the four REST endpoints.
             - **Stateless Bearer auth** — every request carries the pairing token; `GET /ping` verifies connectivity.
-            - **Single port 9381** — one TLS listener serves REST + MCP; no separate WebSocket port.
-            - **Zero-install AI-agent connection** — copy the ready-to-paste prompt from `rcc-app` (URL + token + TLS cert fingerprint) into any AI agent; no client install needed (`protocol/zero-install-client.py` is a pure-Python-stdlib reference client).
+            - **Single port 9381** — one TLS listener serves REST + MCP.
+            - **Zero-install AI-agent connection** — copy the ready-to-paste prompt from `rcc-app` (URL + token) into any AI agent; no client install needed (`protocol/zero-install-client.py` is a pure-Python-stdlib reference client).
 
-            Assets (same set as v0.1.4):
+            Assets:
 
             - `RCC-<version>-x64-setup.exe` — Windows per-user installer (recommended): installs to `%LOCALAPPDATA%\RCC`, start-menu shortcut, launch-at-login ON by default. **Unsigned build**: SmartScreen will warn — choose "More info" → "Run anyway".
-            - `rcc-x86_64-pc-windows-msvc.zip` — Windows x86_64 portable zip: `rcc-app.exe` (GUI) + `rcc-agent.exe` + `rcc-cli.exe`
-            - `rcc_<version>_amd64.deb` — Debian/Ubuntu package: `rcc-app` + `rcc-agent` + `rcc-cli`, menu entry, launch-at-login ON by default (system-wide XDG autostart; the app's "Launch at login" toggle overrides it per user)
-            - `RCC-<version>-x86_64.AppImage` — Linux x86_64 AppImage (run needs FUSE, or `--appimage-extract-and-run`): same three binaries
-            - `rcc-x86_64-unknown-linux-gnu.zip` — Linux x86_64 portable zip: `rcc-agent` + `rcc-cli`
+            - `rcc-x86_64-pc-windows-msvc.zip` — Windows x86_64 portable zip: `rcc-app.exe` (GUI) + `rcc-agent.exe`
+            - `rcc_<version>_amd64.deb` — Debian/Ubuntu package: `rcc-app` + `rcc-agent`, menu entry, launch-at-login ON by default (system-wide XDG autostart; the app's "Launch at login" toggle overrides it per user)
+            - `RCC-<version>-x86_64.AppImage` — Linux x86_64 AppImage (run needs FUSE, or `--appimage-extract-and-run`): same two binaries
+            - `rcc-x86_64-unknown-linux-gnu.zip` — Linux x86_64 portable zip: `rcc-agent` + `rcc-app`
 
-            Run `rcc-app` (GUI) or `rcc-agent --print-token` to get the pairing token, then
-            `rcc-cli --url https://<host>:9381 --token-file token.txt ping`.
+            Run `rcc-app` (GUI) and use "Copy prompt for your AI agent", or `rcc-agent handoff` on the controlled machine.
       - name: mirror to dist branch
         shell: bash
         run: |
