@@ -1,12 +1,11 @@
 //! RCC — the desktop app on the controlled machine.
 //!
 //! A small egui window + tray icon hosting the agent in-process
-//! (`rcc_agent::server`): one toggle enables/disables computer control
-//! (disable closes active sessions immediately), a token panel shows/copies/
-//! exports the pairing token, a status line shows the listener + session
-//! count + last audit event, and an About section carries version/license.
-//! The GUI introduces no new protocol surface — it drives the exact
-//! token/pairing machinery that `rcc-agent handoff` and `rcc-cli setup` use.
+//! (`rcc_agent::server`). The window is deliberately minimal (operator spec
+//! 2027-01-01): a control-mode radio, one large "Copy prompt for your AI
+//! agent" button, a listening-status line (IP + port), and a compact About
+//! block. All pairing-token machinery (copy, export, regenerate) lives in
+//! the system tray and the CLI tools — never in this window.
 //!
 //! Unsigned v1 build (operator decision): expect OS warnings on first run;
 //! see docs/SECURITY.md for the security posture.
@@ -149,6 +148,24 @@ fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str) -> String {
     rcc_transport::connect_prompt(&prompt_target_url(url, lan_ip), token)
 }
 
+/// The `ip:port` endpoint shown in the window's listening-status line. The
+/// agent URL carries the bind host (a hostname or 0.0.0.0-derived name), but
+/// the operator wants the actual IP + port visible: the LAN IP is preferred
+/// for non-loopback binds, loopback passes through unchanged, and the URL's
+/// own host is the fallback when no LAN IP is detectable.
+fn display_endpoint(url: &str, lan_ip: Option<&str>) -> String {
+    let Some((host, port)) = split_authority(url) else {
+        return url.to_string();
+    };
+    if matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost" | "[::1]") {
+        return format!("{host}:{port}");
+    }
+    match lan_ip {
+        Some(ip) => format!("{ip}:{port}"),
+        None => format!("{host}:{port}"),
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // Windows: hold a named mutex for the process lifetime so the Inno Setup
     // installer (AppMutex=RCC-App-Mutex) can detect a running RCC and ask the
@@ -169,8 +186,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 580.0])
-            .with_min_inner_size([420.0, 460.0])
+            .with_inner_size([520.0, 460.0])
+            .with_min_inner_size([440.0, 380.0])
             .with_icon(egui::IconData {
                 width: 32,
                 height: 32,
@@ -179,7 +196,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "RCC",
+        "Remote Computer Control",
         options,
         Box::new(move |cc| {
             apply_style(&cc.egui_ctx);
@@ -221,11 +238,9 @@ struct RccApp {
     last_listen: ControlMode,
     agent: Option<AgentHandle>,
     enabled: bool,
-    reveal_token: bool,
     message: Option<String>,
     /// Whether `message` is an error (red) or an informational note (amber).
     message_is_error: bool,
-    last_audit: Option<String>,
     last_refresh: Option<Instant>,
     tray: Option<Tray>,
     hide_on_close: bool,
@@ -261,10 +276,8 @@ impl RccApp {
             },
             agent: None,
             enabled: false,
-            reveal_token: false,
             message: None,
             message_is_error: false,
-            last_audit: None,
             last_refresh: None,
             hide_on_close: tray.is_some(),
             tray,
@@ -413,21 +426,8 @@ impl RccApp {
         }
     }
 
-    fn consumer_snippet(&self) -> String {
-        let Some(agent) = &self.agent else {
-            return String::new();
-        };
-        format!(
-            "url:              {}\npairing token:    {}\ncert fingerprint: {}",
-            agent.url(),
-            agent.token(),
-            agent.fingerprint()
-        )
-    }
-
     fn refresh_status(&mut self) {
         let sessions = self.agent.as_ref().map_or(0, |a| a.session_count());
-        self.last_audit = read_last_audit(&self.data_dir.join("audit.log"));
         if let Some(tray) = &mut self.tray {
             let state = if !self.enabled {
                 TrayState::Disabled
@@ -461,6 +461,8 @@ impl eframe::App for RccApp {
                         self.note("Pairing token copied to the clipboard.");
                     }
                 }
+                TrayAction::RegenerateToken => self.regenerate(),
+                TrayAction::ExportBundle => self.export_bundle(),
                 TrayAction::ShowWindow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -491,109 +493,73 @@ impl eframe::App for RccApp {
         }
         ctx.request_repaint_after(Duration::from_millis(500));
 
-        ui.heading("RCC — Remote Computer Control");
-        ui.add_space(8.0);
-
-        // Control-mode banner: a state display (the radio below is the
-        // control) with state coloring (green = listening, neutral = off)
-        // and white text for contrast.
-        let (label, fill) = if self.enabled {
-            let mode = match self.mode {
-                ControlMode::Remote => "ENABLED — REMOTE",
-                _ => "ENABLED — LOCAL",
-            };
-            (
-                format!("⏻  Control: {mode}"),
-                egui::Color32::from_rgb(25, 105, 55),
-            )
-        } else {
-            (
-                "⏻  Control: OFF".to_string(),
-                egui::Color32::from_rgb(66, 70, 77),
-            )
-        };
-        egui::Frame::new()
-            .fill(fill)
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .corner_radius(6.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new(label)
-                        .heading()
-                        .color(egui::Color32::WHITE),
-                );
-            });
+        // Window layout per the operator spec (2027-01-01): heading + mode
+        // radios, rule, one large copy-prompt button, rule, listening status
+        // (with the IP:port), and a compact About block pinned to the bottom.
+        // No rcc-cli instructions, no token panel, no accordions in the
+        // window — that machinery lives in the tray and the CLI tools.
         ui.add_space(4.0);
+        ui.heading("Select your mode for allowing control of this computer.");
+        ui.add_space(12.0);
 
         // Control mode radio: Off / Local / Remote. This is the control (and
         // the configurable listen address); the choice is persisted across
-        // restarts.
-        ui.label("Control mode:");
+        // restarts. The Remote hint is the operator's at-a-glance security
+        // note (three words max).
         let mut selected = self.mode;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
             ui.radio_value(&mut selected, ControlMode::Off, "Off");
             ui.radio_value(
                 &mut selected,
                 ControlMode::Local,
                 "Local (this computer only)",
             );
-            ui.radio_value(
-                &mut selected,
-                ControlMode::Remote,
-                "Remote (other computers)",
-            );
+            ui.radio_value(&mut selected, ControlMode::Remote, "Remote (less secure)");
         });
         if selected != self.mode {
             self.apply_mode(selected);
         }
-        if self.mode == ControlMode::Remote {
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 138, 128),
-                "Security warning: Remote mode listens on ALL network interfaces \
-                 (0.0.0.0). Any computer on the network that obtains the pairing \
-                 token can control this machine. Only use Remote on a network you \
-                 trust, and regenerate the token if it may have leaked.",
-            );
-        } else if self.mode == ControlMode::Off {
-            ui.label(
-                "When off, no new connections are accepted and active sessions are closed immediately.",
-            );
-        }
-        ui.add_space(8.0);
 
-        // Launch-at-login (Windows: HKCU Run key; the installer pre-sets it ON).
-        if self.autostart_supported {
-            let before = self.launch_at_login;
-            if ui
-                .checkbox(
-                    &mut self.launch_at_login,
-                    "Launch at login (start RCC when you log in)",
-                )
-                .changed()
-            {
-                self.set_autostart(self.launch_at_login);
-                if self.launch_at_login != before {
-                    // Revert the checkbox if the OS call failed.
-                    self.launch_at_login = before;
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(12.0);
+
+        // The one primary action: copy the ready-to-paste prompt (real URL +
+        // real token) for the user's AI agent on the controlling machine.
+        let lan_ip = local_lan_ip();
+        let prompt = self
+            .agent
+            .as_ref()
+            .map(|a| agent_prompt_text(&a.url(), lan_ip.as_deref(), a.token()));
+        let mut copied = false;
+        ui.add_enabled_ui(prompt.is_some(), |ui| {
+            let text = egui::RichText::new("Copy prompt for your AI agent").size(18.0);
+            let button = egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 44.0));
+            if ui.add(button).clicked() {
+                if let Some(prompt) = &prompt {
+                    ctx.copy_text(prompt.clone());
+                    copied = true;
                 }
             }
-            ui.add_space(8.0);
+        });
+        if copied {
+            self.note("Agent prompt copied to the clipboard — paste it into your AI agent's chat.");
         }
 
-        // Status line.
+        // Listening status: the endpoint (LAN IP + port when known), session
+        // count, and any transient note/error from mode changes or copies.
+        ui.add_space(12.0);
         let sessions = self.agent.as_ref().map_or(0, |a| a.session_count());
         if self.enabled {
             let url = self.agent.as_ref().map_or(String::new(), |a| a.url());
             ui.label(format!(
-                "Listening on {url} · {sessions} active session{}",
+                "Listening on {} · {sessions} active session{}",
+                display_endpoint(&url, lan_ip.as_deref()),
                 if sessions == 1 { "" } else { "s" }
             ));
         } else {
-            ui.label("Stopped — this machine is not controllable.");
-        }
-        if let Some(audit) = &self.last_audit {
-            ui.label(format!("Last audit event: {audit}"));
+            ui.label("Not listening — control is off.");
         }
         if let Some(msg) = &self.message {
             ui.add_space(4.0);
@@ -604,113 +570,26 @@ impl eframe::App for RccApp {
             };
             ui.colored_label(color, egui::RichText::new(msg.clone()));
         }
+
+        // Bottom rule + About, pinned to the bottom of the window: app name,
+        // version, protocol, license, repository — nothing else.
         ui.add_space(12.0);
         ui.separator();
-
-        // "Connect from another computer": makes the app's role explicit —
-        // this window is the *controlled* side. The target address is not
-        // configured here at all; it lives on the controlling machine
-        // (`rcc-cli setup` / `--url` / saved profiles). This panel shows the
-        // address to use and the exact command to run over there.
-        // Precomputed outside the closure (owned strings) so the copy button
-        // can record a note without borrowing conflicts.
-        let conn = self.agent.as_ref().map(|a| {
-            let url = a.url();
-            let lan_ip = local_lan_ip();
-            (
-                url.clone(),
-                setup_command(&url),
-                agent_prompt_text(&url, lan_ip.as_deref(), a.token()),
-            )
-        });
-        egui::CollapsingHeader::new("Connect from another computer")
-            .default_open(true)
-            .show(ui, |ui| {
-                let Some((url, setup, prompt)) = &conn else {
-                    ui.label("Enable control to see this machine's address.");
-                    return;
-                };
-                ui.label("This machine is controlled at (HTTPS REST — the surface AI agents use):");
-                ui.monospace(url);
-                ui.add_space(4.0);
-                ui.label("On the computer that will do the controlling, run:");
-                ui.monospace(setup);
-                ui.label(
-                    "…then paste the pairing token when prompted (Copy token below), or export \
-                     the handoff bundle and run `rcc-cli setup --bundle <file>`.",
-                );
-                ui.add_space(4.0);
-                // Ready-to-paste prompt for the user's AI agent: one plain
-                // sentence with the real address and the real token.
-                if ui.button("Copy prompt for your AI agent").clicked() {
-                    ctx.copy_text(prompt.clone());
-                    self.note(
-                        "Agent prompt copied to the clipboard — paste it into your AI agent's chat.",
-                    );
-                }
-                if self.mode == ControlMode::Local {
-                    ui.add_space(4.0);
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 205, 120),
-                        "This address is loopback-only (127.0.0.1) — other computers cannot \
-                         reach it. To allow control from another machine, switch the Control \
-                         mode above to Remote (listens on all interfaces).",
-                    );
-                }
-            });
-        ui.add_space(8.0);
-
-        // Pairing token panel.
-        let token = self.agent.as_ref().map(|a| a.token().to_string());
-        ui.collapsing("Pairing token", |ui| {
-            let Some(token) = &token else {
-                ui.label("Enable control to see the pairing token.");
-                return;
-            };
-            let shown = if self.reveal_token {
-                token.clone()
-            } else {
-                format!("{}{}", "•".repeat(12), &token[token.len().saturating_sub(4)..])
-            };
-            ui.horizontal(|ui| {
-                ui.monospace(&shown);
-                if ui.checkbox(&mut self.reveal_token, "reveal").changed() {
-                    // Re-render immediately when toggling visibility.
-                    ui.ctx().request_repaint();
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Copy token").clicked() {
-                    ctx.copy_text(token.clone());
-                    self.note("Pairing token copied to the clipboard.");
-                }
-                if ui.button("Copy consumer snippet").clicked() {
-                    ctx.copy_text(self.consumer_snippet());
-                    self.note("Consumer snippet copied to the clipboard.");
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Export handoff bundle…").clicked() {
-                    self.export_bundle();
-                }
-                if ui.button("Regenerate token").clicked() {
-                    self.regenerate();
-                }
-            });
-            ui.label(
-                "Hand the token (or bundle) to the AI agent framework that should control this machine. \
-                 Regenerating instantly invalidates the old token.",
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(8.0);
+            let muted = egui::Color32::from_rgb(150, 158, 170);
+            ui.colored_label(
+                muted,
+                egui::RichText::new("github.com/OddbeakerLLC/oddbeaker-rcc").small(),
             );
-        });
-
-        ui.collapsing("About", |ui| {
-            ui.label(format!("RCC app {}", env!("CARGO_PKG_VERSION")));
-            ui.label(format!("Protocol {}", rcc_core::PROTOCOL_VERSION));
-            ui.label("License: MIT");
-            ui.label("Repository: github.com/OddbeakerLLC/oddbeaker-rcc");
-            ui.label(
-                "This build is unsigned. Data dir + audit log: ".to_string()
-                    + &self.data_dir.display().to_string(),
+            ui.colored_label(
+                muted,
+                egui::RichText::new(format!(
+                    "RCC {} · Protocol {} · MIT",
+                    env!("CARGO_PKG_VERSION"),
+                    rcc_core::PROTOCOL_VERSION
+                ))
+                .small(),
             );
         });
     }
@@ -761,25 +640,6 @@ fn probe_for_agent(listen: std::net::SocketAddr) -> bool {
     })
 }
 
-/// The exact command the controlling machine runs to pair with this one.
-fn setup_command(url: &str) -> String {
-    format!("rcc-cli setup --url {url}")
-}
-
-/// Last audit-log entry as a short human string (`ts method`), or None.
-fn read_last_audit(path: &std::path::Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let last = content.lines().next_back()?;
-    let value: serde_json::Value = serde_json::from_str(last).ok()?;
-    let ts = value.get("ts")?.as_str()?.to_string();
-    let method = value.get("method")?.as_str()?.to_string();
-    let outcome = if value.get("ok")?.as_bool()? {
-        ""
-    } else {
-        " (error)"
-    };
-    Some(format!("{ts} {method}{outcome}"))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,10 +654,25 @@ mod tests {
     }
 
     #[test]
-    fn setup_command_embeds_the_url() {
+    fn display_endpoint_prefers_the_lan_ip_and_keeps_loopback() {
         assert_eq!(
-            setup_command("https://192.168.40.53:9381"),
-            "rcc-cli setup --url https://192.168.40.53:9381"
+            display_endpoint("https://oddbaker-03:9381", Some("192.168.40.53")),
+            "192.168.40.53:9381"
+        );
+        // No LAN IP detectable → the URL's own host.
+        assert_eq!(
+            display_endpoint("https://oddbaker-03:9381", None),
+            "oddbaker-03:9381"
+        );
+        // Loopback passes through unchanged (remote control is impossible).
+        assert_eq!(
+            display_endpoint("https://127.0.0.1:9381", Some("192.168.40.53")),
+            "127.0.0.1:9381"
+        );
+        // An IP-based URL stays as-is.
+        assert_eq!(
+            display_endpoint("https://192.168.40.53:9381", Some("10.0.0.5")),
+            "10.0.0.5:9381"
         );
     }
 

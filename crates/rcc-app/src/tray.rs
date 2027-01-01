@@ -1,6 +1,7 @@
 //! Tray icon + menu for the RCC desktop app (the `tray-icon` crate, the same
 //! crate Tauri uses). The tray mirrors the window controls — enable/disable
-//! toggle, copy token, open the window, quit — and its icon doubles as a
+//! toggle, copy token, regenerate token, export the handoff bundle, open the
+//! window, quit — and its icon doubles as a
 //! compact status surface: green = control enabled and idle, red = remote
 //! session active, gray = control disabled.
 //!
@@ -19,6 +20,10 @@ pub enum TrayAction {
     /// The "Launch at login" item was toggled to this state.
     Autostart(bool),
     CopyToken,
+    /// "Regenerate token" — mint a new pairing token (old one dies).
+    RegenerateToken,
+    /// "Export handoff bundle…" — write the 0600 handoff.json.
+    ExportBundle,
     ShowWindow,
     Quit,
 }
@@ -36,6 +41,8 @@ pub struct Tray {
     toggle: CheckMenuItem,
     autostart: CheckMenuItem,
     id_copy: MenuId,
+    id_regenerate: MenuId,
+    id_export: MenuId,
     id_show: MenuId,
     id_quit: MenuId,
     last_state: Option<TrayState>,
@@ -50,10 +57,14 @@ impl Tray {
         let toggle = CheckMenuItem::new("Control enabled", true, true, None);
         let autostart = CheckMenuItem::new("Launch at login", true, false, None);
         let copy = MenuItem::new("Copy pairing token", true, None);
+        let regenerate = MenuItem::new("Regenerate token", true, None);
+        let export = MenuItem::new("Export handoff bundle…", true, None);
         let show = MenuItem::new("Open RCC window", true, None);
         let quit = MenuItem::new("Quit", true, None);
 
         let id_copy = copy.id().clone();
+        let id_regenerate = regenerate.id().clone();
+        let id_export = export.id().clone();
         let id_show = show.id().clone();
         let id_quit = quit.id().clone();
 
@@ -61,6 +72,8 @@ impl Tray {
         menu.append(&toggle).ok()?;
         menu.append(&autostart).ok()?;
         menu.append(&copy).ok()?;
+        menu.append(&regenerate).ok()?;
+        menu.append(&export).ok()?;
         menu.append(&show).ok()?;
         menu.append(&quit).ok()?;
 
@@ -76,6 +89,8 @@ impl Tray {
             toggle,
             autostart,
             id_copy,
+            id_regenerate,
+            id_export,
             id_show,
             id_quit,
             last_state: None,
@@ -93,6 +108,10 @@ impl Tray {
                 TrayAction::Autostart(self.autostart.is_checked())
             } else if event.id == self.id_copy {
                 TrayAction::CopyToken
+            } else if event.id == self.id_regenerate {
+                TrayAction::RegenerateToken
+            } else if event.id == self.id_export {
+                TrayAction::ExportBundle
             } else if event.id == self.id_show {
                 TrayAction::ShowWindow
             } else if event.id == self.id_quit {
