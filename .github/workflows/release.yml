@@ -14,71 +14,82 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+  build-windows:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
       - name: build
-        run: cargo build --release --target ${{ matrix.target }} --workspace
+        run: cargo build --release --target x86_64-pc-windows-msvc --workspace
       - name: package (windows)
-        if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path target/${{ matrix.target }}/release/rcc-agent.exe,target/${{ matrix.target }}/release/rcc-app.exe -DestinationPath rcc-${{ matrix.target }}.zip
+        run: Compress-Archive -Path target/x86_64-pc-windows-msvc/release/rcc-agent.exe,target/x86_64-pc-windows-msvc/release/rcc-app.exe -DestinationPath rcc-x86_64-pc-windows-msvc.zip
       - name: build installer (windows)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
           $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'rcc-app' } | Select-Object -ExpandProperty version
-          Copy-Item target/${{ matrix.target }}/release/rcc-app.exe packaging/windows/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rcc-app.exe packaging/windows/
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=$ver packaging/windows/rcc.iss
           Move-Item packaging/windows/Output/RCC-$ver-x64-setup.exe RCC-$ver-x64-setup.exe
-      - name: package (linux)
-        if: runner.os == 'Linux'
-        # -j junks the directory paths so the zip stores bare binary names.
-        # (The previous `cd target/.../release && zip ../../...` wrote the zip
-        # into target/ instead of the repo root, so upload-artifact found no
-        # files and the Linux leg failed — the v0.1.1 release failure.)
-        run: zip -j rcc-${{ matrix.target }}.zip target/${{ matrix.target }}/release/rcc-agent target/${{ matrix.target }}/release/rcc-app
-      - name: build deb (linux)
-        if: runner.os == 'Linux'
-        run: BIN_DIR=target/${{ matrix.target }}/release bash scripts/build-deb.sh .
-      - name: build AppImage (linux)
-        if: runner.os == 'Linux'
-        run: BIN_DIR=target/${{ matrix.target }}/release bash scripts/build-appimage.sh .
       - uses: actions/upload-artifact@v4
         with:
-          name: rcc-${{ matrix.target }}
-          path: rcc-${{ matrix.target }}.zip
+          name: rcc-x86_64-pc-windows-msvc
+          path: rcc-x86_64-pc-windows-msvc.zip
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: rcc-linux-deb
-          path: rcc_*.deb
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: rcc-linux-appimage
-          path: RCC-*-x86_64.AppImage
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
         with:
           name: rcc-windows-installer
           path: RCC-*-x64-setup.exe
 
+  # Linux release binaries are built inside an ubuntu:20.04 container (glibc
+  # 2.31) so they run on older distros. Building on ubuntu-latest linked
+  # against the runner's brand-new glibc (2.43 on Ubuntu 26.04) and the v0.1.7
+  # .deb failed at launch on older boxes with
+  # "version `GLIBC_2.43' not found" — while the deb itself declares
+  # libc6 (>= 2.31). The container base IS the documented minimum glibc.
+  build-linux:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:20.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: install build deps
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            curl ca-certificates build-essential pkg-config python3 zip file git
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: build
+        run: cargo build --release --target x86_64-unknown-linux-gnu --workspace
+      - name: package (linux)
+        # -j junks the directory paths so the zip stores bare binary names.
+        # (The previous `cd target/.../release && zip ../../...` wrote the zip
+        # into target/ instead of the repo root, so upload-artifact found no
+        # files and the Linux leg failed — the v0.1.1 release failure.)
+        run: zip -j rcc-x86_64-unknown-linux-gnu.zip target/x86_64-unknown-linux-gnu/release/rcc-agent target/x86_64-unknown-linux-gnu/release/rcc-app
+      - name: build deb (linux)
+        run: BIN_DIR=target/x86_64-unknown-linux-gnu/release bash scripts/build-deb.sh .
+      - name: build AppImage (linux)
+        run: BIN_DIR=target/x86_64-unknown-linux-gnu/release bash scripts/build-appimage.sh .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcc-x86_64-unknown-linux-gnu
+          path: rcc-x86_64-unknown-linux-gnu.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcc-linux-deb
+          path: rcc_*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcc-linux-appimage
+          path: RCC-*-x86_64.AppImage
+
   release:
-    needs: build
+    needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     # Only publish on a real tag push; a workflow_dispatch run is a build-only
     # dry run (artifacts uploaded, nothing published).
@@ -100,25 +111,20 @@ jobs:
             rcc_*.deb
             RCC-*-x86_64.AppImage
           body: |
-            RCC v0.1.7 — GUI redesign; rcc-cli removed.
+            RCC v0.1.8 — Linux glibc compatibility fix.
 
-            What changed since v0.1.5:
+            What changed since v0.1.7:
 
-            - **Connect prompt simplified** to one plain sentence (URL + token) — copy it from the GUI's "Copy prompt for your AI agent" button or `rcc-agent handoff`.
-            - **Main window redesigned**: mode selection ("Select your mode for allowing control of this computer." — Off / Local / Remote), one large "Copy prompt for your AI agent" button, and a trimmed About block. Token copy / regenerate / export, launch-at-login and the enable/disable toggle moved to the system tray.
-            - **rcc-cli removed entirely** — agents connect over HTTPS REST and MCP-over-HTTP on port 9381; no client CLI ships anymore.
-            - **MCP-over-HTTP served by the agent** at `POST /mcp` (initialize / tools/list / tools/call) on the same port as the four REST endpoints.
-            - **Stateless Bearer auth** — every request carries the pairing token; `GET /ping` verifies connectivity.
-            - **Single port 9381** — one TLS listener serves REST + MCP.
-            - **Zero-install AI-agent connection** — copy the ready-to-paste prompt from `rcc-app` (URL + token) into any AI agent; no client install needed (`protocol/zero-install-client.py` is a pure-Python-stdlib reference client).
+            - **Linux binaries rebuilt against an older glibc base** — the Linux build now runs inside an ubuntu:20.04 (glibc 2.31) container instead of the GitHub runner's brand-new glibc. The v0.1.7 Linux build required GLIBC_2.43 and failed at launch on older distros (`version 'GLIBC_2.43' not found`); v0.1.8 launches anywhere with glibc ≥ 2.31 (Ubuntu 20.04+, Debian 11+, Mint 20+). Minimum glibc: **2.31**.
+            - No code changes on top of v0.1.7 (GUI redesign, rcc-cli removed, REST + MCP-over-HTTP on port 9381).
 
             Assets:
 
             - `RCC-<version>-x64-setup.exe` — Windows per-user installer (recommended): installs to `%LOCALAPPDATA%\RCC`, start-menu shortcut, launch-at-login ON by default. **Unsigned build**: SmartScreen will warn — choose "More info" → "Run anyway".
             - `rcc-x86_64-pc-windows-msvc.zip` — Windows x86_64 portable zip: `rcc-app.exe` (GUI) + `rcc-agent.exe`
-            - `rcc_<version>_amd64.deb` — Debian/Ubuntu package: `rcc-app` + `rcc-agent`, menu entry, launch-at-login ON by default (system-wide XDG autostart; the app's "Launch at login" toggle overrides it per user)
-            - `RCC-<version>-x86_64.AppImage` — Linux x86_64 AppImage (run needs FUSE, or `--appimage-extract-and-run`): same two binaries
-            - `rcc-x86_64-unknown-linux-gnu.zip` — Linux x86_64 portable zip: `rcc-agent` + `rcc-app`
+            - `rcc_<version>_amd64.deb` — Debian/Ubuntu package (needs glibc ≥ 2.31): `rcc-app` + `rcc-agent`, menu entry, launch-at-login ON by default (system-wide XDG autostart; the app's "Launch at login" toggle overrides it per user)
+            - `RCC-<version>-x86_64.AppImage` — Linux x86_64 AppImage (glibc ≥ 2.31; run needs FUSE, or `--appimage-extract-and-run`): same two binaries
+            - `rcc-x86_64-unknown-linux-gnu.zip` — Linux x86_64 portable zip (glibc ≥ 2.31): `rcc-agent` + `rcc-app`
 
             Run `rcc-app` (GUI) and use "Copy prompt for your AI agent", or `rcc-agent handoff` on the controlled machine.
       - name: mirror to dist branch

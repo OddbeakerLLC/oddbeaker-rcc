@@ -14,12 +14,21 @@ The `release` workflow (`.github/workflows/release.yml`) triggers on a `v*`
 tag push:
 
 1. Builds release binaries on `windows-latest` (`x86_64-pc-windows-msvc`) and
-   `ubuntu-latest` (`x86_64-unknown-linux-gnu`).
+   inside an `ubuntu:20.04` container (`x86_64-unknown-linux-gnu`).
 2. Uploads each zip as a workflow artifact.
 3. On a tag (not on manual dispatch): attaches the zips to a GitHub Release
    for the tag and force-mirrors the unzipped binaries to the artifacts-only
    `dist` branch (layout `dist/<target>/rcc-agent[.exe]`), fetchable over
    plain git.
+
+**Linux minimum glibc: 2.31.** The Linux leg deliberately builds inside an
+`ubuntu:20.04` container so the shipped binaries (zip, `.deb`, AppImage) run
+on older distros — the container base IS the minimum glibc. Building on
+`ubuntu-latest` instead linked v0.1.7 against glibc 2.43 and the `.deb`
+failed at launch on older boxes (`version 'GLIBC_2.43' not found`), even
+though the deb declares `libc6 (>= 2.31)`. If the floor ever needs to move,
+change the container image in `release.yml` AND the `Depends:` line in
+`scripts/build-deb.sh` together.
 
 **Dry run without publishing:** run the workflow manually
 (`workflow_dispatch`) — it does steps 1–2 only. Use this to verify the build
