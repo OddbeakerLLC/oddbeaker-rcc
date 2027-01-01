@@ -30,8 +30,8 @@ const DEFAULT_PORT: u16 = 9381;
 /// hardcoded loopback bind: the radio IS the configurable listen address.
 /// - Off: the agent is not listening at all (no incoming control).
 /// - Local: loopback only (127.0.0.1) — the historical default behavior.
-/// - Remote: all interfaces (0.0.0.0) so other machines can connect; the UI
-///   shows an explicit security warning while this is selected.
+/// - Remote: all interfaces (0.0.0.0) so other machines can connect; the radio
+///   is labeled "Remote (less secure)" to flag the exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlMode {
     Off,
