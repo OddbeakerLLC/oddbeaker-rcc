@@ -339,6 +339,8 @@ fn keysym_for_named_key(name: &str) -> Option<u32> {
         "f10" => 0xffc7,
         "f11" => 0xffc8,
         "f12" => 0xffc9,
+        "super_l" => 0xffeb, // XK_Super_L
+        "super_r" => 0xffec, // XK_Super_R
         _ => return None,
     })
 }
@@ -613,5 +615,23 @@ fn channel(value: u32, (mask, bits): (u32, u32)) -> u8 {
     } else {
         let v = v << (8 - bits);
         (v | (v >> bits)) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_keys_map_to_keysyms() {
+        assert_eq!(keysym_for_named_key("Return"), Some(0xff0d));
+        assert_eq!(keysym_for_named_key("ENTER"), Some(0xff0d));
+        assert_eq!(keysym_for_named_key("esc"), Some(0xff1b));
+        assert_eq!(keysym_for_named_key("Page_Up"), Some(0xff55));
+        assert_eq!(keysym_for_named_key("f12"), Some(0xffc9));
+        assert_eq!(keysym_for_named_key("space"), Some(0x20));
+        assert_eq!(keysym_for_named_key("super_l"), Some(0xffeb));
+        assert_eq!(keysym_for_named_key("SUPER_R"), Some(0xffec));
+        assert_eq!(keysym_for_named_key("nope"), None);
     }
 }

@@ -535,13 +535,17 @@ impl eframe::App for RccApp {
         let mut copied = false;
         ui.add_enabled_ui(prompt.is_some(), |ui| {
             let text = egui::RichText::new("Copy prompt for your AI agent").size(18.0);
-            let button = egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 44.0));
-            if ui.add(button).clicked() {
-                if let Some(prompt) = &prompt {
-                    ctx.copy_text(prompt.clone());
-                    copied = true;
+            // Half the window width, centered — a button, not a full-width bar.
+            let width = (ui.available_width() * 0.5).max(180.0);
+            let button = egui::Button::new(text).min_size(egui::vec2(width, 44.0));
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                if ui.add(button).clicked() {
+                    if let Some(prompt) = &prompt {
+                        ctx.copy_text(prompt.clone());
+                        copied = true;
+                    }
                 }
-            }
+            });
         });
         if copied {
             self.note("Agent prompt copied to the clipboard — paste it into your AI agent's chat.");

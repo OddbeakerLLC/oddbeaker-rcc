@@ -39,6 +39,10 @@ pub fn keycode_for_named_key(name: &str) -> Option<u16> {
         "f10" => 109, // kVK_F10
         "f11" => 103, // kVK_F11
         "f12" => 111, // kVK_F12
+        // Super maps to Command on macOS (same convention as the modifier
+        // path in `macos_backend`).
+        "super_l" => 55, // kVK_Command
+        "super_r" => 54, // kVK_RightCommand
         _ => return None,
     })
 }
@@ -160,6 +164,8 @@ mod tests {
         assert_eq!(keycode_for_named_key("Page_Up"), Some(116));
         assert_eq!(keycode_for_named_key("f12"), Some(111));
         assert_eq!(keycode_for_named_key("space"), Some(49));
+        assert_eq!(keycode_for_named_key("super_l"), Some(55));
+        assert_eq!(keycode_for_named_key("SUPER_R"), Some(54));
         assert_eq!(keycode_for_named_key("nope"), None);
     }
 

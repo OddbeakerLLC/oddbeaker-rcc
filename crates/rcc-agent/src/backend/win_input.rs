@@ -91,7 +91,9 @@ pub fn vk_for_named_key(name: &str) -> Option<u16> {
         "f9" => 0x78,
         "f10" => 0x79,
         "f11" => 0x7a,
-        "f12" => 0x7b, // VK_F12
+        "f12" => 0x7b,     // VK_F12
+        "super_l" => 0x5b, // VK_LWIN
+        "super_r" => 0x5c, // VK_RWIN
         _ => return None,
     })
 }
@@ -144,6 +146,8 @@ mod tests {
         assert_eq!(vk_for_named_key("Page_Up"), Some(0x21));
         assert_eq!(vk_for_named_key("f12"), Some(0x7b));
         assert_eq!(vk_for_named_key("space"), Some(0x20));
+        assert_eq!(vk_for_named_key("super_l"), Some(0x5b));
+        assert_eq!(vk_for_named_key("SUPER_R"), Some(0x5c));
         assert_eq!(vk_for_named_key("nope"), None);
     }
 
