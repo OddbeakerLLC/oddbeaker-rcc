@@ -200,6 +200,20 @@ impl HandoffBundle {
     }
 }
 
+/// The one-sentence connect prompt the operator pastes into an AI agent's
+/// chat (operator feedback 2027-01-01: the old multi-step prompt was too
+/// intimidating). It embeds the agent URL and the pairing token and nothing
+/// else — the agent discovers the REST/MCP surface at the URL itself. Auth
+/// is unchanged: the token is sent as a per-request Bearer token.
+pub fn connect_prompt(target: &str, token: &str) -> String {
+    let mut prompt =
+        format!("Go to {target} and do what it says. Use this token to authenticate: {token}.");
+    if target.contains("<target-ip>") {
+        prompt.push_str(" Replace <target-ip> with this computer's IP address.");
+    }
+    prompt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +225,19 @@ mod tests {
         assert!(t
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[test]
+    fn connect_prompt_is_one_plain_sentence_with_url_and_token() {
+        assert_eq!(
+            connect_prompt("https://192.168.40.53:9381", "abc123token"),
+            "Go to https://192.168.40.53:9381 and do what it says. Use this token to authenticate: abc123token."
+        );
+        // Placeholder target gets the one substitution hint appended.
+        assert_eq!(
+            connect_prompt("https://<target-ip>:9381", "abc123token"),
+            "Go to https://<target-ip>:9381 and do what it says. Use this token to authenticate: abc123token. Replace <target-ip> with this computer's IP address."
+        );
     }
 
     #[test]

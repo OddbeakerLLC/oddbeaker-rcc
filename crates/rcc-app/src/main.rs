@@ -142,81 +142,11 @@ fn prompt_target_url(url: &str, lan_ip: Option<&str>) -> String {
 }
 
 /// The ready-to-paste prompt for the user's AI agent on the controlling
-/// machine: real address (LAN IP), real token, real cert fingerprint. The
-/// agent speaks one protocol — the four-endpoint HTTPS REST API (MVP
-/// decision 2027-01-01: the WebSocket transport is gone) — and additionally
-/// serves MCP-over-HTTP at `POST /mcp`. The agent installs nothing; the
-/// certificate fingerprint is checked with stop-on-mismatch before the token
-/// is sent.
-fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str, fingerprint: &str) -> String {
-    let target = prompt_target_url(url, lan_ip);
-    let mut lines: Vec<String> = vec![
-        "I want you to control my computer using RCC (remote computer control). The connection is a small HTTPS REST API — plain HTTPS requests with JSON bodies, no libraries to install. Follow the steps in order.".to_string(),
-        String::new(),
-        "CONNECTION DETAILS".to_string(),
-        format!("- REST endpoint: {target}"),
-        "- Pairing token (SECRET — never print, log, or share it; keep it in a temporary file readable only by you, or in memory, and delete it when the session ends):".to_string(),
-        format!("    {token}"),
-        "- Expected TLS certificate SHA-256 fingerprint:".to_string(),
-        format!("    {fingerprint}"),
-    ];
-    if target.contains("<target-ip>") {
-        lines.push(
-            "Replace <target-ip> with this computer's IP address on your network (run `ipconfig` on Windows or `ip addr` on Linux/macOS on my machine to find it).".to_string(),
-        );
-    }
-    // Hostname alternative: only worth mentioning when the host is a name
-    // (not an IP literal) and the primary form is not that hostname already.
-    if let Some((host, port)) = split_authority(url) {
-        let hostname_url = format!("https://{host}:{port}");
-        if host.parse::<std::net::IpAddr>().is_err()
-            && host != "localhost"
-            && hostname_url != target
-        {
-            lines.push(format!(
-                "If your network resolves hostnames, {hostname_url} also works."
-            ));
-        }
-    }
-    lines.extend([
-        String::new(),
-        "STEP 1 — Connect and check the certificate".to_string(),
-        "My computer's agent uses a self-signed TLS certificate. Connect over TLS with certificate-authority verification disabled, compute the SHA-256 hash of the peer certificate (DER form), and compare it to the expected fingerprint above. If it does not match, STOP: do not send the token, and tell me — the endpoint is not my machine.".to_string(),
-        String::new(),
-    ]);
-    lines.extend(rest_steps());
-    lines.push(String::new());
-    lines.push(
-        "Optional convenience: if the `rcc-cli` tool happens to already be available it can do all of this (pair with `rcc-cli setup --url` using the REST endpoint above), and `rcc-cli mcp` exposes the same operations as an MCP (Model Context Protocol) server over stdio for MCP-capable agent frameworks. The agent itself also serves MCP-over-HTTP: POST JSON-RPC MCP messages to /mcp (same Bearer token) and it answers initialize, tools/list and tools/call. None of this is required and nothing needs to be installed.".to_string(),
-    );
-    lines.join("\n")
-}
-
-/// The REST-first STEP 2/3 block: the whole control surface in four plain
-/// HTTPS endpoints.
-fn rest_steps() -> Vec<String> {
-    vec![
-        "STEP 2 — Use the REST API (plain HTTPS + JSON)".to_string(),
-        "- Auth: send the pairing token on every request as the header `Authorization: Bearer` followed by the token. A wrong or missing token is rejected with HTTP 401 before anything is processed.".to_string(),
-        "- GET /ping → {\"version\":\"1.0\",\"agent\":\"rcc-agent\"}".to_string(),
-        "- GET /displays → [{\"id\":0,\"x\":0,\"y\":0,\"width\":1366,\"height\":768,\"scale_factor\":1.0}]".to_string(),
-        "- POST /screenshot — body {\"display\"?,\"region\"?{\"x\",\"y\",\"width\",\"height\"},\"quality\"?} → {\"display\",\"format\":\"jpeg\",\"width\",\"height\",\"scale_factor\",\"data_base64\"} — data_base64 holds the JPEG bytes; {\"display\":\"all\"} returns a JSON array with one such result per display".to_string(),
-        "- POST /input — body is one operation, e.g. {\"method\":\"mouse_move\",\"params\":{\"x\":100,\"y\":200}} → its result ({} for the input operations). All operations (method → params):".to_string(),
-        "    mouse_move {\"display\"?,\"x\",\"y\"}".to_string(),
-        "    mouse_click {\"display\"?,\"x\"?,\"y\"?,\"button\":\"left\"|\"right\"|\"middle\",\"count\"?}".to_string(),
-        "    mouse_double_click {\"display\"?,\"x\"?,\"y\"?}".to_string(),
-        "    mouse_drag {\"display\"?,\"from\":{\"x\",\"y\"},\"to\":{\"x\",\"y\"},\"button\"?}".to_string(),
-        "    scroll {\"display\"?,\"x\"?,\"y\"?,\"delta\",\"direction\":\"up\"|\"down\"|\"left\"|\"right\"}".to_string(),
-        "    key {\"key\":\"Return\"|\"space\"|\"F1\"|…,\"modifiers\"?:[\"ctrl\",\"alt\",\"shift\",\"super\"],\"direction\"?:\"tap\"|\"press\"|\"release\"}".to_string(),
-        "    type_text {\"text\":\"any text\"}".to_string(),
-        "  A JSON array of these objects runs the operations in order and stops at the first error.".to_string(),
-        "- Coordinates are absolute screen pixels within the given display (omit \"display\" for the primary one). Errors come back as an HTTP 4xx/5xx status with {\"error\":{\"code\":-32002,\"message\":\"...\"}} (JSON-RPC error codes; -32002 out of bounds, -32001 unknown display).".to_string(),
-        String::new(),
-        "STEP 3 — Verify, then control my computer".to_string(),
-        "- GET /ping and confirm the reply reports version 1.0.".to_string(),
-        "- GET /displays, then POST /screenshot: base64-decode data_base64 and look at the JPEG — that is my screen.".to_string(),
-        "- POST /input to operate it as I ask.".to_string(),
-    ]
+/// machine: one plain sentence (operator feedback 2027-01-01) with the real
+/// address (LAN IP preferred) and the real pairing token. The agent discovers
+/// the REST/MCP surface at the URL itself; nothing needs to be installed.
+fn agent_prompt_text(url: &str, lan_ip: Option<&str>, token: &str) -> String {
+    rcc_transport::connect_prompt(&prompt_target_url(url, lan_ip), token)
 }
 
 fn main() -> eframe::Result<()> {
@@ -690,7 +620,7 @@ impl eframe::App for RccApp {
             (
                 url.clone(),
                 setup_command(&url),
-                agent_prompt_text(&url, lan_ip.as_deref(), a.token(), a.fingerprint()),
+                agent_prompt_text(&url, lan_ip.as_deref(), a.token()),
             )
         });
         egui::CollapsingHeader::new("Connect from another computer")
@@ -710,8 +640,8 @@ impl eframe::App for RccApp {
                      the handoff bundle and run `rcc-cli setup --bundle <file>`.",
                 );
                 ui.add_space(4.0);
-                // Ready-to-paste prompt for the user's AI agent: real
-                // address, real token, real cert fingerprint.
+                // Ready-to-paste prompt for the user's AI agent: one plain
+                // sentence with the real address and the real token.
                 if ui.button("Copy prompt for your AI agent").clicked() {
                     ctx.copy_text(prompt.clone());
                     self.note(
@@ -912,96 +842,34 @@ mod tests {
     }
 
     #[test]
-    fn agent_prompt_carries_the_real_address_token_and_fingerprint() {
+    fn agent_prompt_is_one_plain_sentence_with_url_and_token() {
         let prompt = agent_prompt_text(
             "https://oddbaker-03:9381",
             Some("192.168.40.53"),
             "abc123token",
-            "aabbccddeeff00112233445566778899aabbccddeeff112233445566778899aa",
         );
-        // REST-only: the LAN-IP endpoint is the target and the prompt says
-        // nothing needs to be installed.
-        assert!(
-            prompt.contains("- REST endpoint: https://192.168.40.53:9381"),
-            "{prompt}"
+        // Operator feedback 2027-01-01: the prompt is one plain sentence with
+        // the agent URL and the token embedded — nothing else.
+        assert_eq!(
+            prompt,
+            "Go to https://192.168.40.53:9381 and do what it says. Use this token to authenticate: abc123token."
         );
+        // No technical scaffolding left: no steps, no fingerprint, no
+        // protocol spec, no WebSocket remnants, no placeholders.
+        assert!(!prompt.contains("STEP"), "{prompt}");
+        assert!(!prompt.contains("fingerprint"), "{prompt}");
         assert!(!prompt.contains("wss://"), "{prompt}");
         assert!(!prompt.contains("WebSocket"), "{prompt}");
-        assert!(prompt.contains("no libraries to install"), "{prompt}");
-        assert!(prompt.contains("abc123token"), "{prompt}");
-        assert!(
-            prompt.contains("aabbccddeeff00112233445566778899aabbccddeeff112233445566778899aa"),
-            "{prompt}"
-        );
-        // No placeholders left behind when the LAN IP is known.
         assert!(!prompt.contains('<'), "{prompt}");
         assert!(!prompt.contains('>'), "{prompt}");
-        // The hostname form is offered as an optional alternative.
-        assert!(
-            prompt.contains("https://oddbaker-03:9381 also works"),
-            "{prompt}"
-        );
-        // The REST surface is spelled out: auth header, endpoints, and the
-        // operation shapes an agent needs to drive the machine.
-        assert!(prompt.contains("Authorization: Bearer"), "{prompt}");
-        for endpoint in [
-            "GET /ping",
-            "GET /displays",
-            "POST /screenshot",
-            "POST /input",
-        ] {
-            assert!(prompt.contains(endpoint), "missing {endpoint} in {prompt}");
-        }
-        for method in [
-            "mouse_move",
-            "mouse_click",
-            "mouse_double_click",
-            "mouse_drag",
-            "scroll",
-            "key",
-            "type_text",
-        ] {
-            assert!(prompt.contains(method), "missing {method} in {prompt}");
-        }
-        assert!(prompt.contains("data_base64"), "{prompt}");
-        // The display:"all" convenience is documented.
-        assert!(prompt.contains("\"display\":\"all\""), "{prompt}");
-        // MCP is mentioned as an optional path (stdio bridge + POST /mcp).
-        assert!(prompt.contains("rcc-cli mcp"), "{prompt}");
-        assert!(prompt.contains("/mcp"), "{prompt}");
-        // rcc-cli is optional, not an install step.
-        assert!(prompt.contains("nothing needs to be installed"), "{prompt}");
-        assert!(!prompt.contains("install it first"), "{prompt}");
-        // Steps appear in order: connect+fingerprint → REST API → control.
-        let step1 = prompt.find("STEP 1").expect("step 1");
-        let step2 = prompt.find("STEP 2").expect("step 2");
-        let step3 = prompt.find("STEP 3").expect("step 3");
-        assert!(step1 < step2 && step2 < step3, "{prompt}");
-        assert!(prompt.find("abc123token").unwrap() < step1, "{prompt}");
-        assert!(prompt.find("aabbccddeeff").unwrap() < step1, "{prompt}");
-        // TOFU posture stays: fingerprint compared before the token is sent,
-        // stop on mismatch.
-        assert!(prompt.contains("does not match, STOP"), "{prompt}");
-        assert!(prompt.contains("do not send the token"), "{prompt}");
-        // Secret-handling note present.
-        assert!(prompt.contains("never print, log, or share"), "{prompt}");
     }
 
     #[test]
     fn agent_prompt_without_a_lan_ip_uses_a_substitutable_placeholder() {
-        let prompt = agent_prompt_text("https://oddbaker-03:9381", None, "abc123token", "aabbcc");
-        assert!(
-            prompt.contains("- REST endpoint: https://<target-ip>:9381"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("Replace <target-ip> with this computer's IP address"),
-            "{prompt}"
-        );
-        // The hostname form is still offered as an alternative.
-        assert!(
-            prompt.contains("https://oddbaker-03:9381 also works"),
-            "{prompt}"
+        let prompt = agent_prompt_text("https://oddbaker-03:9381", None, "abc123token");
+        assert_eq!(
+            prompt,
+            "Go to https://<target-ip>:9381 and do what it says. Use this token to authenticate: abc123token. Replace <target-ip> with this computer's IP address."
         );
     }
 
@@ -1011,11 +879,10 @@ mod tests {
             "https://127.0.0.1:9381",
             Some("192.168.40.53"),
             "abc123token",
-            "aabbcc",
         );
-        assert!(
-            prompt.contains("- REST endpoint: https://127.0.0.1:9381"),
-            "{prompt}"
+        assert_eq!(
+            prompt,
+            "Go to https://127.0.0.1:9381 and do what it says. Use this token to authenticate: abc123token."
         );
         assert!(!prompt.contains("<target-ip>"), "{prompt}");
     }

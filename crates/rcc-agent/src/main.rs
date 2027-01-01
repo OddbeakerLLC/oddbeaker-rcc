@@ -160,8 +160,12 @@ fn run_handoff(
     println!("  cert fingerprint: {}", identity.fingerprint());
     println!("  token file:       {}", dir.join("token").display());
     println!();
-    println!("Hand this to the consuming client (AI agent framework, rcc-cli, scripts):");
-    println!("  rcc-cli setup --url {url}      # paste the token when asked");
+    // One plain sentence to paste into an AI agent's chat (operator feedback
+    // 2027-01-01) — the agent discovers the REST/MCP surface at the URL.
+    println!("Prompt to paste into your AI agent's chat:");
+    println!("  {}", rcc_transport::connect_prompt(&url, token));
+    println!();
+    println!("Or pair rcc-cli:  rcc-cli setup --url {url}   # paste the token when asked");
     if wrote_bundle {
         println!("  rcc-cli setup --bundle <this bundle file>   # imports url + token");
     } else {
