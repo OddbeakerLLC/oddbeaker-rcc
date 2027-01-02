@@ -41,7 +41,7 @@ Security model: threat model, pairing token (0600, never in repo), TLS cert stra
 CI matrix: fmt/clippy/build/test on ubuntu/windows/macos, plus a Linux Xvfb job (xvfb + libx11/libxtst) that runs the real capture tests under `xvfb-run`.
 
 ### README.md / LICENSE
-README: scope, layout, transport, platform stance, MIT rationale. LICENSE: MIT (replaced the GPL-3 initial-commit license per operator decision).
+README: scope, layout, transport, setup/pairing, safety (auth, consent indicator, audit log), platform stance, MIT rationale. LICENSE: MIT (replaced the GPL-3 initial-commit license per operator decision).
 
 ### scripts/build-release.sh + docs/RELEASING.md
 Local release-build script (host or named target → `rcc-<target>.zip`, same artifacts as CI; zip → python3 → PowerShell fallbacks) and the releasing doc (GHA tag flow, workflow_dispatch build-only dry run, local flow, failure history).
