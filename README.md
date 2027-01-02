@@ -2,6 +2,12 @@
 
 Remote Computer Control (RCC) — give an AI agent the ability to control a computer the way a human does, or to observe a human's session and offer assistance.
 
+---
+
+![screenshot](rcc-screenshot.png)
+
+---
+
 v1 scope is exactly three capabilities, no more:
 
 1. **See** — capture what is on the target computer's screen.
